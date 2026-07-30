@@ -1,0 +1,279 @@
+#include <gtest/gtest.h>
+
+#include <cstring>
+#include <memory>
+
+#include "scoreboard.h"
+#include "tl/types.h"
+
+using namespace tl;
+
+class ScoreboardTest : public ::testing::Test {
+ protected:
+  static constexpr uint64_t kBase  = 0x1000;
+  static constexpr uint64_t kBytes = 0x100;
+
+  LinkParams p_;  // w=8
+  std::unique_ptr<TlScoreboard> sb_;
+  size_t next_idx_ = 0;
+
+  void SetUp() override {
+    sb_ = std::make_unique<TlScoreboard>(p_, kBase, kBytes);
+  }
+
+  void poke8(uint64_t addr, const uint8_t (&b)[8]) { sb_->poke(addr, b, 8); }
+
+  // 登记事务并返回其 index
+  size_t submit(const Txn& t) {
+    const size_t idx = next_idx_++;
+    sb_->expect(idx, t);
+    return idx;
+  }
+
+  Rsp ack(size_t idx, const Txn& t, data_t data = 0, bool denied = false) {
+    Rsp r;
+    r.txn_index = idx;
+    r.source    = 0;
+    r.opcode    = (t.opcode == OpA::Get) ? OpD::AccessAckData : OpD::AccessAck;
+    r.size      = t.size;
+    r.data      = data;
+    r.denied    = denied;
+    r.corrupt   = denied && (t.opcode == OpA::Get);
+    return r;
+  }
+
+  size_t nmis() const { return sb_->mismatches().size(); }
+};
+
+TEST_F(ScoreboardTest, PokeThenPeekRoundTrips) {
+  const uint8_t in[8] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04};
+  poke8(0x1000, in);
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  EXPECT_EQ(std::memcmp(in, out, 8), 0);
+}
+
+TEST_F(ScoreboardTest, GetMatchingMemoryPasses) {
+  // §4.5：little-endian naturally aligned —— byte lane 0 是最低地址，也是 LSB
+  const uint8_t in[8] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04};
+  poke8(0x1000, in);
+  Txn t;
+  t.opcode  = OpA::Get;
+  t.address = 0x1000;
+  t.size    = 3;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t, 0x04030201EFBEADDEull));
+  EXPECT_EQ(nmis(), 0u);
+}
+
+TEST_F(ScoreboardTest, GetMismatchIsRecorded) {
+  const uint8_t in[8] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04};
+  poke8(0x1000, in);
+  Txn t;
+  t.opcode  = OpA::Get;
+  t.address = 0x1000;
+  t.size    = 3;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t, 0x04030201EFBEAD00ull));  // lane 0 错
+  ASSERT_EQ(nmis(), 1u);
+  EXPECT_NE(sb_->mismatches()[0].find("mismatch"), std::string::npos);
+}
+
+TEST_F(ScoreboardTest, GetIgnoresInactiveLanes) {
+  // size=2 @ 0x1000 -> active lanes 0..3；lane 4..7 是 don't-care，
+  // slave 填任何值都不得判为失配（§4.5）
+  const uint8_t in[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, in);
+  Txn t;
+  t.opcode  = OpA::Get;
+  t.address = 0x1000;
+  t.size    = 2;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t, 0xFFFFFFFF44332211ull));  // 高 4 lane 为垃圾值
+  EXPECT_EQ(nmis(), 0u);
+}
+
+TEST_F(ScoreboardTest, GetAtNonZeroLaneOffset) {
+  // size=2 @ 0x1004 -> active lanes 4..7
+  const uint8_t in[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, in);
+  Txn t;
+  t.opcode  = OpA::Get;
+  t.address = 0x1004;
+  t.size    = 2;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t, 0x88776655FFFFFFFFull));  // 低 4 lane 为垃圾值
+  EXPECT_EQ(nmis(), 0u);
+}
+
+TEST_F(ScoreboardTest, PutFullDataWritesAllActiveLanes) {
+  Txn t;
+  t.opcode  = OpA::PutFullData;
+  t.address = 0x1000;
+  t.size    = 3;
+  t.data    = 0x0807060504030201ull;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t));
+  EXPECT_EQ(nmis(), 0u);
+
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  const uint8_t want[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+  EXPECT_EQ(std::memcmp(out, want, 8), 0);
+}
+
+TEST_F(ScoreboardTest, PutFullDataLeavesBytesOutsideActiveRegionUntouched) {
+  const uint8_t in[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, in);
+  Txn t;
+  t.opcode  = OpA::PutFullData;
+  t.address = 0x1000;
+  t.size    = 1;                      // 只写 lane 0..1
+  t.data    = 0xFFFFFFFFFFFFBBAAull;  // 高位是垃圾，不应写入
+  const size_t i = submit(t);
+  sb_->check(ack(i, t));
+
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  const uint8_t want[8] = {0xAA, 0xBB, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  EXPECT_EQ(std::memcmp(out, want, 8), 0);
+}
+
+TEST_F(ScoreboardTest, PutPartialWritesOnlyMaskedLanes) {
+  // §7.2.3："Some subset of the contents ... will be written"
+  const uint8_t in[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, in);
+  Txn t;
+  t.opcode  = OpA::PutPartialData;
+  t.address = 0x1000;
+  t.size    = 3;
+  t.mask    = 0xA5;  // lanes 0,2,5,7
+  t.data    = 0xF0E0D0C0B0A09080ull;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t));
+
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  const uint8_t want[8] = {0x80, 0x22, 0xA0, 0x44, 0x55, 0xD0, 0x77, 0xF0};
+  EXPECT_EQ(std::memcmp(out, want, 8), 0);
+}
+
+TEST_F(ScoreboardTest, PutPartialWithZeroMaskWritesNothing) {
+  const uint8_t in[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, in);
+  Txn t;
+  t.opcode  = OpA::PutPartialData;
+  t.address = 0x1000;
+  t.size    = 3;
+  t.mask    = 0x00;  // 合法：全零 mask 什么都不写
+  t.data    = 0xFFFFFFFFFFFFFFFFull;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t));
+  EXPECT_EQ(nmis(), 0u);
+
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  EXPECT_EQ(std::memcmp(out, in, 8), 0);
+}
+
+TEST_F(ScoreboardTest, PutThenGetSeesNewValue) {
+  // §6.5：响应发出后，新操作必须看到新值
+  Txn put;
+  put.opcode  = OpA::PutFullData;
+  put.address = 0x1010;
+  put.size    = 2;
+  put.data    = 0x00000000DDCCBBAAull;
+  const size_t pi = submit(put);
+  sb_->check(ack(pi, put));
+
+  Txn get;
+  get.opcode  = OpA::Get;
+  get.address = 0x1010;
+  get.size    = 2;
+  const size_t gi = submit(get);
+  sb_->check(ack(gi, get, 0x00000000DDCCBBAAull));
+  EXPECT_EQ(nmis(), 0u);
+}
+
+TEST_F(ScoreboardTest, DeniedOutOfRangeResponseIsAccepted) {
+  // 越界地址被 deny 是 slave 的正常行为，不该记失配。
+  //
+  // 注意这条**不能**用来验证 §4.4 的"denied 不得改变内容"：地址在范围外，
+  // 所以一个忽略 denied 的实现会写到参考内存数组之外（越界写，不是可观测的
+  // 内容改变），下面的 memcmp 永远不会因为它声称的原因失败。
+  // 真正覆盖 §4.4 的是下一条 DeniedInRangeLeavesMemoryUnchanged。
+  Txn t;
+  t.opcode  = OpA::PutFullData;
+  t.address = kBase + kBytes;  // 越界
+  t.size    = 3;
+  t.data    = 0xFFFFFFFFFFFFFFFFull;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t, /*data=*/0, /*denied=*/true));
+  EXPECT_EQ(nmis(), 0u);
+
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  const uint8_t zeros[8] = {};
+  EXPECT_EQ(std::memcmp(out, zeros, 8), 0);
+}
+
+TEST_F(ScoreboardTest, DeniedInRangeLeavesMemoryUnchanged) {
+  // §4.4："When an operation is denied, it must have no effect on the
+  // permissions of the data block, nor change its contents"
+  //
+  // 用**范围内**地址才能真正测到这条：若实现忽略 denied 而照常落笔，
+  // 0x1000 处的字节会被改写，memcmp 会失败。同时该响应本身不合规
+  // （范围内不该被 deny），故也应记一条失配——两件事一起断言。
+  const uint8_t init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, init);
+
+  Txn t;
+  t.opcode  = OpA::PutFullData;
+  t.address = 0x1000;  // 在范围内
+  t.size    = 3;
+  t.data    = 0xFFFFFFFFFFFFFFFFull;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t, /*data=*/0, /*denied=*/true));
+
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  EXPECT_EQ(std::memcmp(out, init, 8), 0) << "denied 响应改动了参考内存";
+
+  ASSERT_EQ(nmis(), 1u);
+  EXPECT_NE(sb_->mismatches()[0].find("denied"), std::string::npos);
+}
+
+TEST_F(ScoreboardTest, DeniedForInRangeAddressIsRecorded) {
+  Txn t;
+  t.opcode  = OpA::Get;
+  t.address = 0x1000;  // 在范围内，不该被 deny
+  t.size    = 3;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t, /*data=*/0, /*denied=*/true));
+  ASSERT_EQ(nmis(), 1u);
+  EXPECT_NE(sb_->mismatches()[0].find("denied"), std::string::npos);
+  // 地址必须以十六进制出现。曾经这里写的是 "0x" + std::to_string(addr)，
+  // 于是 0x1000 被打成 "0x4096"，调试时会主动误导人。
+  EXPECT_NE(sb_->mismatches()[0].find("0x1000"), std::string::npos)
+      << sb_->mismatches()[0];
+}
+
+TEST_F(ScoreboardTest, OutOfRangeAddressWithoutDeniedIsRecorded) {
+  Txn t;
+  t.opcode  = OpA::Get;
+  t.address = kBase + kBytes;  // 越界，却未被 deny
+  t.size    = 3;
+  const size_t i = submit(t);
+  sb_->check(ack(i, t, /*data=*/0, /*denied=*/false));
+  ASSERT_EQ(nmis(), 1u);
+}
+
+TEST_F(ScoreboardTest, UnknownTxnIndexIsRecorded) {
+  Txn t;
+  t.opcode  = OpA::Get;
+  t.address = 0x1000;
+  t.size    = 3;
+  sb_->check(ack(/*idx=*/999, t));
+  ASSERT_EQ(nmis(), 1u);
+  EXPECT_NE(sb_->mismatches()[0].find("999"), std::string::npos);
+}

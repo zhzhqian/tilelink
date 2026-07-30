@@ -1,0 +1,85 @@
+#include "stub_slave.h"
+
+namespace tl {
+
+TlStubSlave::TlStubSlave(const LinkParams& p) : p_(p), a_gen_(ReadyPattern{}) {}
+
+void TlStubSlave::set_a_ready_pattern(ReadyPattern p) { a_gen_.reset(p); }
+
+void TlStubSlave::set_a_ready_only_when_valid(bool on) {
+  ready_only_when_valid_ = on;
+}
+
+void TlStubSlave::set_auto_respond(uint32_t latency_n) {
+  auto_respond_ = true;
+  manual_       = false;
+  latency_n_    = latency_n;
+  queue_.clear();   // 切换模式时清空：否则旧模式遗留的 beat 会在之后忽然冒出来
+}
+
+void TlStubSlave::drive_d(const ChanD& sig, bool valid) {
+  manual_       = true;
+  auto_respond_ = false;
+  manual_sig_   = sig;
+  manual_valid_ = valid;
+  queue_.clear();
+}
+
+void TlStubSlave::tick() {
+  // ---- A 侧：算 ready，检测握手 ----
+  // 组合侧：可以读本周期的 *A.valid（§4.1 允许 ready 依赖 valid）。
+  bool ready = a_gen_.next();
+  if (ready_only_when_valid_ && !*A.valid) ready = false;
+  A.ready = ready;
+
+  // 用 A.fire() 而非手写 *A.valid && A.ready：前者带"端口未 bind"的具名断言，
+  // 手写版在未 bind 时只会是一次无信息的段错误。
+  const bool a_fire = A.fire();
+  if (a_fire) {
+    accepted_.push_back(*A.sig);
+    if (auto_respond_) {
+      ChanD r;
+      // Table 15：配对是唯一的
+      r.opcode = (A.sig->opcode == OpA::Get) ? OpD::AccessAckData
+                                             : OpD::AccessAck;
+      r.size   = A.sig->size;     // §7.2.4/5 回声
+      r.source = A.sig->source;   // §6.4 回声
+      r.param  = 0;               // Table 19/20 恒 0
+      queue_.push_back(Pending{r, cycle_ + latency_n_});
+    }
+  }
+
+  // ---- D 侧 ----
+  if (manual_) {
+    D.sig   = manual_sig_;
+    D.valid = manual_valid_;
+  } else {
+    // 顺序是 load-bearing：**先 present，再判握手**。
+    //
+    // 反过来写（先拿上一拍的 D.valid 去和本拍的 *D.ready 比、再重算 D.valid）会
+    // 让 d_ready 拉高的那一拍同时 pop 掉 beat 并落下 d_valid。而 monitor 在
+    // slave.tick() 之后采样、以 `d_valid && *d_ready` 判握手，于是它看到的永远是
+    // "停滞时 valid=1/ready=0，接受时 valid=0/ready=1"——一次握手都观测不到，
+    // 在途条目永不退休，跑久了还会误报 NO_PROGRESS / D_STALL。
+    // 只有 d_ready 一开始就为高时才碰巧正确，所以这个 bug 在无背压时是隐形的。
+    //
+    // §5 rule 2：被拒的 beat 必须继续 present 且内容不变，故 present 分支不看
+    // ready，只看队首是否到期。
+    if (!queue_.empty() && queue_.front().ready_cycle <= cycle_) {
+      D.sig   = queue_.front().rsp;
+      D.valid = true;
+    } else {
+      D.valid = false;
+    }
+
+    // 此刻 D.valid 是本拍新写的值，*D.ready 是本拍 master 写的值——两者相与
+    // 正是**本拍**的握手，与 monitor 采样到的完全一致。
+    // 注意 pop 之后 D.valid 仍保持为真：d_valid 必须贯穿被接受的那一拍，
+    // 下一拍才落下。
+    if (D.valid && *D.ready) queue_.pop_front();
+  }
+
+  ++cycle_;
+}
+
+}  // namespace tl

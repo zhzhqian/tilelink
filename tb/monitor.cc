@@ -1,0 +1,312 @@
+#include "monitor.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdio>
+#include <vector>
+
+namespace tl {
+namespace {
+
+std::string hex(uint64_t v) {
+  char b[32];
+  std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v));
+  return b;
+}
+
+std::string dec(uint64_t v) { return std::to_string(v); }
+
+}  // namespace
+
+TlMonitor::TlMonitor(const LinkParams& p, WatchdogLimits w) : p_(p), w_(w) {
+  // 一次性校验链路参数，让非法配置在构造时就崩，而不是等到仿真中途。
+  // 尤其 o >= 32 时 check_a 里的 1u << p_.o 是 UB：实测 o=32 会让每一个合法
+  // source 都被误判成越界。
+  assert(p.w != 0 && (p.w & (p.w - 1)) == 0 && "bus width must be a power of two");
+  assert(p.w <= 8 * sizeof(mask_t) && "bus width exceeds mask_t");
+  assert(p.o > 0 && p.o < 32 && "source id width must be in (0, 32)");
+}
+
+void TlMonitor::attach(const OutPort<ChanA>& a, const OutPort<ChanD>& d) {
+  a_ = &a;
+  d_ = &d;
+}
+
+void TlMonitor::fail(uint64_t cycle, const char* r, std::string detail) {
+  v_.push_back(Violation{cycle, r, std::move(detail)});
+}
+
+void TlMonitor::check_a(uint64_t cycle, const ChanA& s) {
+  const uint8_t op = static_cast<uint8_t>(s.opcode);
+  if (op != 0 && op != 1 && op != 4) {
+    fail(cycle, rule::kAOpcode, "a_opcode=" + dec(op));
+  }
+
+  if (s.param != 0) {
+    fail(cycle, rule::kAParam, "a_param=" + dec(s.param));
+  }
+
+  const bool size_ok = s.size <= p_.max_size();
+  if (!size_ok) {
+    fail(cycle, rule::kASize,
+         "a_size=" + dec(s.size) + " max=" + dec(p_.max_size()));
+  }
+
+  if (s.source >= (1u << p_.o)) {
+    fail(cycle, rule::kASource,
+         "a_source=" + dec(s.source) + " width=" + dec(p_.o));
+  }
+
+  // 对齐与 mask 检查依赖 size 合法（否则 active_mask 的移位无意义）
+  if (size_ok) {
+    const uint64_t bytes = 1ull << s.size;
+    if ((s.address & (bytes - 1)) != 0) {
+      fail(cycle, rule::kAAddrAlign,
+           "a_address=" + hex(s.address) + " a_size=" + dec(s.size));
+    } else {
+      // active_mask 的三条前提（w 是 2 的幂、size <= max_size、address 对齐）
+      // 由它内部的 assert 强制。此处走到这一行时前两条已由上面的 size_ok 与
+      // 对齐检查保证 —— 这个顺序是 load-bearing 的，不要重排。
+      const mask_t am = active_mask(p_, s.address, s.size);
+      const mask_t m  = s.mask;
+      if (s.opcode == OpA::PutPartialData) {
+        if ((m & ~am) != 0) {
+          fail(cycle, rule::kAMaskSubset,
+               "a_mask=" + hex(m) + " active=" + hex(am));
+        }
+      } else if (m != am) {
+        fail(cycle, rule::kAMaskExact,
+             "a_mask=" + hex(m) + " expected=" + hex(am));
+      }
+    }
+  }
+
+  if (s.opcode == OpA::Get && s.corrupt) {
+    fail(cycle, rule::kACorruptGet, "a_corrupt=1");
+  }
+
+  auto it = out_.find(s.source);
+  if (it != out_.end()) {
+    fail(cycle, rule::kASourceUnique,
+         "a_source=" + dec(s.source) + " outstanding since cycle " +
+             dec(it->second.a_cycle));
+  }
+  // 无论是否重复，都用新请求覆盖该条目。若保留旧条目，线上真正在飞的那个请求
+  // 就不在表里了：它的合法响应会被 check_d 报成 D_SOURCE_ECHO（误告 slave），
+  // 而它自己也逃过 NO_PROGRESS 看门狗。这与 check_d 里"畸形响应也退休条目"是
+  // 同一条原则——报出真正的错误，但不要让残留状态级联出假错误。
+  out_[s.source] = Outstanding{s.opcode, s.size, s.address, s.mask, cycle,
+                               /*progress_reported=*/false};
+}
+
+void TlMonitor::check_d(uint64_t cycle, const ChanD& s) {
+  const uint8_t op = static_cast<uint8_t>(s.opcode);
+  if (op != 0 && op != 1) {
+    fail(cycle, rule::kDOpcode, "d_opcode=" + dec(op));
+  }
+
+  if (s.param != 0) {
+    fail(cycle, rule::kDParam, "d_param=" + dec(s.param));
+  }
+
+  // Table 19 的 d_corrupt 恒 0 是无条件的：denied 的 AccessAck 仍须 corrupt=0。
+  // 故此处不可写成通用的 denied => corrupt。
+  if (s.opcode == OpD::AccessAck && s.corrupt) {
+    fail(cycle, rule::kDCorruptAccessAck,
+         "d_corrupt=1 d_denied=" + dec(s.denied ? 1 : 0));
+  }
+
+  if (s.opcode == OpD::AccessAckData && s.denied && !s.corrupt) {
+    fail(cycle, rule::kDDeniedNeedsCorrupt, "d_denied=1 d_corrupt=0");
+  }
+
+  auto it = out_.find(s.source);
+  if (it == out_.end()) {
+    fail(cycle, rule::kDSourceEcho, "d_source=" + dec(s.source));
+    return;  // 无对应请求，后续按请求比对的检查无从进行
+  }
+  const Outstanding req = it->second;
+
+  // 纯防御性备份，在正常驱动下**不可达**：a_cycle 只由 check_a 写入当前 cycle，
+  // 而 sample() 的 cycle 单调不减，故命中在途表的条目必有 a_cycle <= cycle。
+  // §4.2 "not before" 的实际执行者是上面的 D_SOURCE_ECHO —— 请求还没被接受时
+  // 在途表里根本没有条目。留着这条是因为它的规则文本记录了 §4.2 的边界语义；
+  // 不要因为"没有测试覆盖"就以为这条规则没在生效，真正生效的是 D_SOURCE_ECHO。
+  if (cycle < req.a_cycle) {
+    fail(cycle, rule::kDBeforeRequest,
+         "d_cycle=" + dec(cycle) + " a_cycle=" + dec(req.a_cycle));
+  }
+
+  const OpD want =
+      (req.opcode == OpA::Get) ? OpD::AccessAckData : OpD::AccessAck;
+  if (s.opcode != want) {
+    fail(cycle, rule::kDPairing,
+         "d_opcode=" + dec(op) + " expected=" +
+             dec(static_cast<uint8_t>(want)) + " for a_opcode=" +
+             dec(static_cast<uint8_t>(req.opcode)));
+  }
+
+  if (s.size != req.size) {
+    fail(cycle, rule::kDSize,
+         "d_size=" + dec(s.size) + " a_size=" + dec(req.size));
+  }
+
+  // 即使响应本身不合规（配对错、size 不符），也照样退休该在途条目：这个事务在
+  // 线上确实已经被应答了。不退休会让同一个 source 在后续复用时再报一次
+  // A_SOURCE_UNIQUE，把一个错误级联成两个。Task 6 的前进性看门狗读同一张表，
+  // 因此"畸形响应也算应答"这条策略是它的前提。
+  out_.erase(it);
+}
+
+void TlMonitor::sample(uint64_t cycle) {
+  assert(a_ != nullptr && d_ != nullptr && "TlMonitor::sample() before attach()");
+  assert(a_->ready != nullptr && d_->ready != nullptr &&
+         "TlMonitor::sample() on unbound ports; call bind() first");
+  // 单调性是多处逻辑的隐含前提：kDBeforeRequest 之所以"不可达"、以及下面所有
+  // cycle - start 的无符号减法之所以安全，都依赖它。倒退一个周期会让 NO_PROGRESS
+  // 报出 "unanswered for 18446744073709551615 cycles" 这种无意义信息。
+  assert((!have_last_cycle_ || cycle >= last_cycle_) &&
+         "TlMonitor::sample() called with a decreasing cycle");
+  have_last_cycle_ = true;
+  last_cycle_      = cycle;
+
+  const Beat b{cycle,   a_->valid, *a_->ready, d_->valid, *d_->ready,
+               a_->sig, d_->sig};
+  if (wave_.size() < kWaveDepth) {
+    wave_.push_back(b);
+  } else {
+    wave_[wave_head_] = b;
+    wave_head_ = (wave_head_ + 1) % kWaveDepth;
+  }
+
+  // 顺序是 load-bearing：A 必须先于 D 检查。
+  //  - 零延迟 slave（§4.2）在同一周期 fire A 与 D，先 A 才能把请求登记进在途表
+  //  - §6.4 的"响应被接受那一周期仍在途"由此顺序自动成立：同周期复用 source
+  //    时，check_a 看到旧条目仍在表中，报 A_SOURCE_UNIQUE
+  //
+  // §4.2 的"请求被拒绝的同一周期其响应不得 fire"没有单独的规则常量，不是漏写：
+  // 该情形必然表现为二者之一 —— 该 source 从未被接受过（check_d 找不到在途条目，
+  // 报 D_SOURCE_ECHO），或该 source 正被非法复用（check_a 报 A_SOURCE_UNIQUE）。
+  // 已被现有检查完全覆盖，不要再加一条。
+  if (a_->valid && *a_->ready) check_a(cycle, a_->sig);
+  if (d_->valid && *d_->ready) check_d(cycle, d_->sig);
+
+  // §5 rule 3i：slave 也必须最终接受已 present 的 A beat —— 但它有豁免。
+  // D 优先级高于 A，所以只要 slave 手上还有未应答的请求（在途表非空），它无限期
+  // 拒绝新的 A 请求是合规的（§5.2 "Very slow arbiter (conforming)"）。故此检查
+  // 以 out_.empty() 为门槛：表空意味着无豁免可用。
+  //
+  // 缺了这一条，A 侧死锁是完全静默的：a_valid 高、a_ready 低跑五百个周期不会
+  // 产生任何违规，因为 NO_PROGRESS 只看已经 fire 过的请求。
+  if (a_->valid && !*a_->ready && out_.empty()) {
+    if (!a_stalling_) {
+      a_stalling_       = true;
+      a_stall_reported_ = false;
+      a_stall_start_    = cycle;
+    } else if (!a_stall_reported_ &&
+               cycle - a_stall_start_ >= w_.a_stall_limit) {
+      fail(cycle, rule::kAStall,
+           "a_ready low for " + dec(cycle - a_stall_start_ + 1) +
+               " consecutive cycles while a_valid high and nothing outstanding"
+               " (limit=" + dec(w_.a_stall_limit) + ")");
+      a_stall_reported_ = true;
+    }
+  } else {
+    a_stalling_ = false;
+  }
+
+  // §5 rule 3：master 必须最终接受已 present 的 D beat。master 在 TL-UL 中没有
+  // 更高优先级通道（E 仅 TL-C 存在），故无豁免可用，无条件必须最终接受。
+  // 停滞第 (d_stall_limit + 1) 个周期时报违规，每次停滞只报一次。
+  if (d_->valid && !*d_->ready) {
+    if (!d_stalling_) {
+      d_stalling_       = true;
+      d_stall_reported_ = false;
+      d_stall_start_    = cycle;
+    } else if (!d_stall_reported_ &&
+               cycle - d_stall_start_ >= w_.d_stall_limit) {
+      fail(cycle, rule::kDStall,
+           "d_ready low for " + dec(cycle - d_stall_start_ + 1) +
+               " consecutive cycles while d_valid high (limit=" +
+               dec(w_.d_stall_limit) + ")");
+      d_stall_reported_ = true;
+    }
+  } else {
+    d_stalling_ = false;
+  }
+
+  // §5 forward progress。必须放在 check_d 之后：本周期被应答的请求已从表中移除，
+  // 不应被误报。AnsweredOnTheLimitCycleIsNotReported 这条测试专门钉住该顺序。
+  //
+  // out_ 是 unordered_map，迭代顺序不确定。同一周期有多个请求同时超限时，若边迭代
+  // 边上报，violations() 的先后就不可复现，依赖 violations()[0] 的测试会变 flaky。
+  // 故先收集、按 source 排序，再上报。
+  std::vector<uint32_t> tripped;
+  for (const auto& kv : out_) {
+    if (!kv.second.progress_reported &&
+        cycle - kv.second.a_cycle >= w_.outstanding_limit) {
+      tripped.push_back(kv.first);
+    }
+  }
+  std::sort(tripped.begin(), tripped.end());
+  for (uint32_t src : tripped) {
+    Outstanding& o = out_.at(src);
+    fail(cycle, rule::kNoProgress,
+         "a_source=" + dec(src) + " unanswered for " +
+             dec(cycle - o.a_cycle) + " cycles (limit=" +
+             dec(w_.outstanding_limit) + ")");
+    o.progress_reported = true;
+  }
+}
+
+std::string TlMonitor::waveform() const {
+  static const char* kOpA[8] = {"PutFull", "PutPart", "?2",  "?3",
+                                "Get",     "?5",      "?6",  "?7"};
+  static const char* kOpD[8] = {"Ack", "AckDat", "?2", "?3",
+                                "?4",  "?5",     "?6", "?7"};
+  // 两个分支的字段宽度必须逐列一致，否则 valid/invalid 两种行的分隔符对不齐，
+  // 而这份转储的唯一用途就是被人眼扫读。a_data 是必须有的一列：诊断
+  // PutFullData / PutPartialData 的数据失配时，master 实际驱动了什么值是最关键的
+  // 信息，而它无法从别处反推出来。
+  std::string s =
+      "cycle  a_val a_rdy a_op     a_addr     a_size a_mask a_data             | "
+      "d_val d_rdy d_op    d_src d_size d_den d_cor d_data\n";
+  for (size_t k = 0; k < wave_.size(); ++k) {
+    const Beat& b = wave_[(wave_head_ + k) % wave_.size()];
+    char line[256];
+    if (b.a_valid) {
+      std::snprintf(line, sizeof line,
+                    "%6llu   %d     %d   %-8s 0x%08llx %-6u 0x%02x   0x%016llx | ",
+                    static_cast<unsigned long long>(b.cycle), b.a_valid ? 1 : 0,
+                    b.a_ready ? 1 : 0,
+                    kOpA[static_cast<uint8_t>(b.a.opcode) & 7],
+                    static_cast<unsigned long long>(b.a.address),
+                    static_cast<unsigned>(b.a.size),
+                    static_cast<unsigned>(b.a.mask),
+                    static_cast<unsigned long long>(b.a.data));
+    } else {
+      std::snprintf(line, sizeof line,
+                    "%6llu   0     %d   %-8s %-10s %-6s %-6s %-18s | ",
+                    static_cast<unsigned long long>(b.cycle),
+                    b.a_ready ? 1 : 0, "-", "-", "-", "-", "-");
+    }
+    s += line;
+    if (b.d_valid) {
+      std::snprintf(line, sizeof line,
+                    "  %d     %d   %-7s %-5u %-6u %-5d %-5d 0x%016llx\n",
+                    b.d_valid ? 1 : 0, b.d_ready ? 1 : 0,
+                    kOpD[static_cast<uint8_t>(b.d.opcode) & 7], b.d.source,
+                    static_cast<unsigned>(b.d.size), b.d.denied ? 1 : 0,
+                    b.d.corrupt ? 1 : 0,
+                    static_cast<unsigned long long>(b.d.data));
+    } else {
+      std::snprintf(line, sizeof line,
+                    "  0     %d   %-7s %-5s %-6s %-5s %-5s %s\n",
+                    b.d_ready ? 1 : 0, "-", "-", "-", "-", "-", "-");
+    }
+    s += line;
+  }
+  return s;
+}
+
+}  // namespace tl

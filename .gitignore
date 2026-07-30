@@ -1,0 +1,10 @@
+# CMake 构建产物
+/build/
+
+# 指向 build/ 的软链，供 clangd 解析 include 路径。
+# 由 CMAKE_EXPORT_COMPILE_COMMANDS 生成，配置时重建：
+#   ln -sf build/compile_commands.json compile_commands.json
+/compile_commands.json
+
+# clangd 的索引缓存
+/.cache/

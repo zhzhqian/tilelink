@@ -1,0 +1,203 @@
+#include "stub_tb.h"
+
+#include <cstring>
+
+namespace tl {
+
+void StubTb::build(const LinkParams& p, WatchdogLimits w) {
+  p_  = p;
+  m_  = std::make_unique<TlStubMaster>(p);
+  s_  = std::make_unique<TlStubSlave>(p);
+  bind(m_->A, s_->A);   // A: master -> slave
+  bind(s_->D, m_->D);   // D: slave  -> master
+  mon_ = std::make_unique<TlMonitor>(p, w);
+  mon_->attach(m_->A, s_->D);
+  cycle_ = 0;
+}
+
+void StubTb::run(uint64_t cycles) {
+  for (uint64_t i = 0; i < cycles; ++i) {
+    // 与 TlTb::run 完全相同的顺序：master 是寄存侧、slave 是组合侧，
+    // monitor 在两者之后采样。
+    m_->tick();
+    s_->tick();
+    mon_->sample(cycle_);
+    ++cycle_;
+  }
+}
+
+bool violations_contain(const std::vector<Violation>& v, const char* rule) {
+  for (const Violation& x : v) {
+    // 指针相等只是快路径；判据是文本比较。理由见 stub_tb.h 中的说明。
+    if (x.rule == rule || std::strcmp(x.rule, rule) == 0) return true;
+  }
+  return false;
+}
+
+bool StubTb::has_rule(const char* r) const {
+  return violations_contain(mon_->violations(), r);
+}
+
+std::string StubTb::report() const {
+  std::string s = "VIOLATIONS (" + std::to_string(nviol()) + "):\n";
+  for (const Violation& v : mon_->violations()) {
+    s += "  cycle " + std::to_string(v.cycle) + ": " + v.rule + "\n";
+    if (!v.detail.empty()) s += "      " + v.detail + "\n";
+  }
+  return s + mon_->waveform();
+}
+
+ChanA StubTb::legal_get(uint64_t addr, uint8_t size, uint32_t src) const {
+  ChanA a;
+  a.opcode  = OpA::Get;
+  a.address = addr;
+  a.size    = size;
+  a.source  = src;
+  a.mask    = active_mask(p_, addr, size);
+  return a;
+}
+
+ChanA StubTb::legal_put_full(uint64_t addr, uint8_t size, data_t data,
+                             uint32_t src) const {
+  ChanA a;
+  a.opcode  = OpA::PutFullData;
+  a.address = addr;
+  a.size    = size;
+  a.source  = src;
+  a.data    = data;
+  a.mask    = active_mask(p_, addr, size);
+  return a;
+}
+
+ChanA StubTb::legal_put_partial(uint64_t addr, uint8_t size, mask_t mask,
+                                uint32_t src) const {
+  ChanA a;
+  a.opcode  = OpA::PutPartialData;
+  a.address = addr;
+  a.size    = size;
+  a.source  = src;
+  a.mask    = mask;
+  return a;
+}
+
+ChanD StubTb::ack_for(const ChanA& a) const {
+  ChanD d;
+  d.opcode = (a.opcode == OpA::Get) ? OpD::AccessAckData : OpD::AccessAck;
+  d.size   = a.size;
+  d.source = a.source;
+  return d;
+}
+
+void StubTb::TearDown() {
+  if (expect_violations_ || !mon_) return;
+  EXPECT_TRUE(mon_->violations().empty()) << report();
+}
+
+// ---- RealMasterStubSlaveTb ----
+
+void RealMasterStubSlaveTb::build(const LinkParams& p, uint32_t d_buf_depth,
+                                  WatchdogLimits w) {
+  p_ = p;
+  m_ = std::make_unique<TlMaster>(p, d_buf_depth);
+  s_ = std::make_unique<TlStubSlave>(p);
+  bind(m_->A, s_->A);
+  bind(s_->D, m_->D);
+  mon_ = std::make_unique<TlMonitor>(p, w);
+  mon_->attach(m_->A, s_->D);
+  cycle_ = 0;
+}
+
+void RealMasterStubSlaveTb::run(uint64_t cycles) {
+  for (uint64_t i = 0; i < cycles; ++i) {
+    m_->tick();
+    s_->tick();
+    mon_->sample(cycle_);
+    ++cycle_;
+  }
+}
+
+bool RealMasterStubSlaveTb::run_until_idle(uint64_t budget) {
+  for (uint64_t i = 0; i < budget; ++i) {
+    run(1);
+    if (m_->idle()) return true;
+  }
+  ADD_FAILURE() << "master still busy after " << cycle_ << " cycles\n"
+                << report();
+  return false;
+}
+
+bool RealMasterStubSlaveTb::has_rule(const char* r) const {
+  return violations_contain(mon_->violations(), r);
+}
+
+std::string RealMasterStubSlaveTb::report() const {
+  std::string s = "VIOLATIONS (" + std::to_string(nviol()) + "):\n";
+  for (const Violation& v : mon_->violations()) {
+    s += "  cycle " + std::to_string(v.cycle) + ": " + v.rule + "\n";
+    if (!v.detail.empty()) s += "      " + v.detail + "\n";
+  }
+  return s + mon_->waveform();
+}
+
+void RealMasterStubSlaveTb::TearDown() {
+  if (expect_violations_ || !mon_) return;
+  EXPECT_TRUE(mon_->violations().empty()) << report();
+  // 与 TlTb::TearDown 对齐：只查"无违规"会让一个中途卡死的测试悄悄通过。
+  EXPECT_TRUE(m_->idle()) << "测试结束时 master 仍有未完成事务\n" << report();
+  EXPECT_FALSE(m_->A.valid) << "测试结束时 a_valid 仍悬着";
+}
+
+// ---- StubMasterRealSlaveTb ----
+
+void StubMasterRealSlaveTb::build(const LinkParams& p, uint64_t base,
+                                  uint64_t bytes, uint32_t latency_n,
+                                  uint32_t depth, WatchdogLimits w) {
+  p_ = p;
+  m_ = std::make_unique<TlStubMaster>(p);
+  s_ = std::make_unique<TlSlave>(p, base, bytes, latency_n, depth);
+  bind(m_->A, s_->A);
+  bind(s_->D, m_->D);
+  mon_ = std::make_unique<TlMonitor>(p, w);
+  mon_->attach(m_->A, s_->D);
+  cycle_ = 0;
+}
+
+void StubMasterRealSlaveTb::run(uint64_t cycles) {
+  for (uint64_t i = 0; i < cycles; ++i) {
+    m_->tick();
+    s_->tick();
+    mon_->sample(cycle_);
+    ++cycle_;
+  }
+}
+
+bool StubMasterRealSlaveTb::has_rule(const char* r) const {
+  return violations_contain(mon_->violations(), r);
+}
+
+std::string StubMasterRealSlaveTb::report() const {
+  std::string s = "VIOLATIONS (" + std::to_string(nviol()) + "):\n";
+  for (const Violation& v : mon_->violations()) {
+    s += "  cycle " + std::to_string(v.cycle) + ": " + v.rule + "\n";
+    if (!v.detail.empty()) s += "      " + v.detail + "\n";
+  }
+  return s + mon_->waveform();
+}
+
+ChanA StubMasterRealSlaveTb::legal_get(uint64_t addr, uint8_t size,
+                                       uint32_t src) const {
+  ChanA a;
+  a.opcode  = OpA::Get;
+  a.address = addr;
+  a.size    = size;
+  a.source  = src;
+  a.mask    = active_mask(p_, addr, size);
+  return a;
+}
+
+void StubMasterRealSlaveTb::TearDown() {
+  if (expect_violations_ || !mon_) return;
+  EXPECT_TRUE(mon_->violations().empty()) << report();
+}
+
+}  // namespace tl

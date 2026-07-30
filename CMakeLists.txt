@@ -1,0 +1,107 @@
+cmake_minimum_required(VERSION 3.20)
+project(tilelink_tlul CXX)
+
+# 下限是 3.20 而非 3.14：GTest::gtest / GTest::gtest_main 这两个 imported target
+# 由 FindGTest 在 3.20 才引入（3.14-3.19 只提供已废弃的 GTest::GTest / GTest::Main），
+# 且 gtest_discover_tests 的 DISCOVERY_MODE PRE_TEST 需要 3.18。若声称支持 3.14，
+# 在老版本上 find_package(GTest) 会成功、从而绕过下面的 FetchContent 回退，
+# 然后在 generate 阶段报 "target GTest::gtest not found" —— 是个静默陷阱。
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# 导出 compile_commands.json，供 clangd / IDE 解析 include 路径。
+# 不导出的话编辑器会把 #include "tl/types.h" 报成找不到文件——纯假报，但很扰人。
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# 本项目只面向 GCC / Clang。
+# -Wconversion 在这里格外值钱：mask_t 是 uint8_t、size 是 log2 值、地址是 64 位，
+# 隐式窄化很容易悄悄吃掉高位 lane。现在开着是零成本，等 tb/ 与 test/ 铺开再开
+# 就变成一次清理工程了。
+set(TL_WARNINGS -Wall -Wextra -Wpedantic -Wconversion)
+
+# 默认 Debug：本项目的全部价值在于定位 cycle-accurate 的协议违规，
+# 没有 -g 的话失败断言无法直接进 gdb。
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
+endif()
+
+# 端口层持有互指的裸指针（InPort/OutPort），ASan/UBSan 值得随手可开。
+option(TL_SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+if(TL_SANITIZE)
+  list(APPEND TL_WARNINGS -fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# GoogleTest：优先系统包，回退到 FetchContent（需要网络）
+find_package(GTest QUIET)
+if(NOT GTest_FOUND)
+  include(FetchContent)
+  # 只要 gtest：不建 gmock、不生成安装规则
+  set(BUILD_GMOCK   OFF CACHE BOOL "" FORCE)
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(googletest
+    URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.zip)
+  FetchContent_MakeAvailable(googletest)
+  set(TL_GTEST      gtest)
+  set(TL_GTEST_MAIN gtest_main)
+else()
+  set(TL_GTEST      GTest::gtest)
+  set(TL_GTEST_MAIN GTest::gtest_main)
+endif()
+
+enable_testing()
+
+# 警告只加在自己的 target 上。不用 add_compile_options：目录级选项会追加到
+# googletest 自身的 -Wno-* 之后，把上游刻意关掉的警告重新打开。
+function(tl_private_warnings target)
+  get_target_property(type ${target} TYPE)
+  if(NOT type STREQUAL "INTERFACE_LIBRARY")
+    target_compile_options(${target} PRIVATE ${TL_WARNINGS})
+  endif()
+endfunction()
+
+# DUT：开发者实现体。Task 8 之前 src/ 为空，故用 GLOB 容忍缺失。
+file(GLOB TL_DUT_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc)
+if(TL_DUT_SRCS)
+  add_library(tl ${TL_DUT_SRCS})
+  target_include_directories(tl PUBLIC include)
+else()
+  add_library(tl INTERFACE)
+  target_include_directories(tl INTERFACE include)
+endif()
+tl_private_warnings(tl)
+
+# testbench 验证组件
+file(GLOB TL_TB_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tb/*.cc)
+if(TL_TB_SRCS)
+  add_library(tltb ${TL_TB_SRCS})
+  target_include_directories(tltb PUBLIC include tb)
+  target_link_libraries(tltb PUBLIC tl ${TL_GTEST})
+else()
+  add_library(tltb INTERFACE)
+  target_include_directories(tltb INTERFACE include tb)
+  target_link_libraries(tltb INTERFACE tl ${TL_GTEST})
+endif()
+tl_private_warnings(tltb)
+
+file(GLOB TL_TEST_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/*.cc)
+add_executable(tl_tests ${TL_TEST_SRCS})
+target_link_libraries(tl_tests PRIVATE tltb ${TL_GTEST_MAIN})
+tl_private_warnings(tl_tests)
+
+include(GoogleTest)
+# POST_BUILD 模式下发现超时会把刚链接好的二进制删掉，变成一次没有可调试产物的
+# build 失败；PRE_TEST 把发现推迟到 ctest 阶段。默认 5s 对静态初始化较重的
+# 参数化测试也偏紧。
+gtest_discover_tests(tl_tests
+  DISCOVERY_MODE    PRE_TEST
+  DISCOVERY_TIMEOUT 60)
+
+# ctest 只读已生成的测试清单：新增 test/*.cc 后若不先 build，会在旧清单上报绿
+# 并返回 0。check 目标把"构建"和"跑测试"绑在一起，避免这个假绿。
+add_custom_target(check
+  COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
+  DEPENDS tl_tests
+  WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
