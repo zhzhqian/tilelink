@@ -4,8 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目定位
 
-TileLink **TL-UL**（Uncached Lightweight）的 cycle-accurate C++ 模型，最终服务于 CPU simulator。
+TileLink 的 cycle-accurate C++ 模型，最终服务于 CPU simulator。
 拓扑固定为**一个 master（模拟 CPU）+ 一个 slave（模拟 cache）直连**，无 interconnect。
+
+conformance level 由 `LinkParams::level` 门控（`Level{UL, UH, C, None}`，默认 `UL`）：
+**TL-UL** 全部完成；**TL-UH** 的 Atomic + Hint 已有 testbench、DUT 待实现（见下方「当前状态」）；
+TL-UH 的 burst 与 TL-C 尚未开始。
 
 项目采用**测试先行（TDD）**：testbench 与全部用例先写好，DUT 由开发者填。这条分工边界是硬约定：
 
@@ -49,11 +53,26 @@ cmake -S . -B build -DTL_SANITIZE=ON      # ASan + UBSan（端口层持互指裸
 
 ### 当前状态
 
-TL-UL DUT 已实现完毕。**基线是全绿**，任何一条红都是回归：
+**TL-UL DUT 已实现完毕；TL-UH（Atomic + Hint）的 testbench 已交付，DUT 未实现。**
+
+因此**基线不再是全绿**，而是「292 绿 + 24 红，且红的全部带 `Atomic` / `Hint` 前缀」：
 
 ```bash
-cd build && ctest 2>&1 | tail -3     # 截至 2026-08-05：213 个测试，213 绿
+cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 截至 2026-08-05：316 条，24 红
+cd build && ctest 2>&1 | grep -E '^\s+[0-9]+ - ' | grep -vE 'Atomic|Hint'   # 必须无输出
 ```
+
+**第二条命令才是真正的回归判据。** 那 24 条红是 TL-UH 的待实现规格（测试先行，与 TL-UL
+那轮的「初始提交：testbench，DUT 待实现」→「实现 DUT：213/213」同构），**不是失败**；
+而任何一条**不带** `Atomic` / `Hint` 前缀的红都是货真价实的回归。
+
+不要为了让那 24 条变绿去改 `test/`——那等于删规格；要让它们变绿，只能按
+`include/tl/master.h` 义务 7-9 与 `include/tl/slave.h` 义务 7-11 实现
+`src/master.cc` / `src/slave.cc`，目标 316/316。
+
+TL-UH 那轮的规格与实施记录见 `docs/superpowers/specs/2026-08-05-tl-uh-atomic-hint-design.md`
+与 `docs/superpowers/plans/2026-08-05-tl-uh-atomic-hint-part{1,2}.md`（两份 plan 末尾各有
+「as-built 状态与交付后修正」附录，记录了执行时对计划的偏离与理由）。
 
 **sanitizer 构建必须一起跑，它不是可选项。** 本项目已经出现过三处只有 ASan/UBSan 才看得见、
 普通构建照常报绿的 bug（denied 请求越界访存、空 queue 上 `front()`/`pop()` 取到垃圾 Txn）：
@@ -63,7 +82,7 @@ cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j && (cd 
 ```
 
 `.vscode/tasks.json` 里那条「仅非 DUT（应 163/163）」的排除清单**已经过期**，别当基线用；
-现在直接看全量 213/213。
+现在按上面那两条命令核对。
 
 ## 架构要点
 
