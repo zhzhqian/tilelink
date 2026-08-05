@@ -2551,3 +2551,61 @@ cmake --build build-asan -j > /dev/null && (cd build-asan && ctest 2>&1 | tail -
 2. **scoreboard 的 denied 逻辑假设 `denied ⟺ 越界`（Task 10）。** `kMinAtomicSize` 让 in-range 的窄
    atomic 也能被合法拒绝。spec §6.3 只写了「monitor 绝不能报它」，漏了 scoreboard 这一半 ——
    不修的话 `SizeBelowMinIsDenied` 这条**正向**用例会被 `TearDown` 判红，矛头指向 slave。
+
+---
+
+## 附录：as-built 状态与交付后修正
+
+**执行日期：** 2026-08-05。Task 8-15 全部完成。提交序列 `88382d6` → `14bae4a`。
+
+### 终态
+
+```
+316 条总数：292 绿 + 24 红
+阶段 A（Task 8-13）：290 条全绿，普通构建与 ASan/UBSan 构建各一遍
+阶段 B（Task 14-15）：26 条新增，24 红 2 绿
+非 atomic/hint 的失败项：0（ctest | grep -vE 'Atomic|Hint' 输出为空）
+ASan/UBSan 报告：0 —— 红全部是干净的 gtest 断言失败
+```
+
+阶段 A 每个 Task 的测试数与计划预测**逐条精确吻合**（240 → 251 → 258 → 260 → 263 → 290），
+无需任何纠偏。
+
+### 与计划的唯一偏差：预测 26 红，实际 24 红
+
+`AtomicWireTest.AtomicMaskIsExactAndParamIsPassedThrough` 与
+`HintWireTest.IntentMaskIsExactAndCorruptIsZero` **合法为绿**，不是假绿。
+
+原因：这两条只考真 master 的 **A 侧线上行为**，而 master 走的是通用路径 ——
+
+- `src/master.cc:48` 是 `if (tx.opcode != OpA::PutPartialData) tx.mask = make_bit_mask(...)`，
+  即除 `PutPartialData` 外**一切** opcode 都按 `active_mask` 算 mask，Atomic 与 Intent
+  自动满足 Table 22/24/26 的精确相等要求
+- `a_param` 由 `ChanA::from_txn` 透传，Task 8 已补上
+- `a_corrupt` 默认 false，满足 Table 26
+
+所以 UH 在 A 侧本就正确，尚未实现的只有 slave 的 atomic/HintAck 与 master 的 UL 门控
+assert。这两条现在是**回归守卫**：DUT 实现过程中若有人给 atomic 单独写一条 mask 计算
+路径并写错，它们会立刻变红。
+
+> 计划里「26 红」那个数字属于对 DUT 现状的预测，不是规格。核对时应以
+> 「阶段 A 的 290 条全绿 + 红的全部带 Atomic/Hint 前缀」为准，这两条判据都成立。
+
+### 执行方式上的一处事故（不影响产物）
+
+Task 14 / 15 原计划各派一个 subagent 并行执行。两者并发在同一个 `build/` 目录上跑
+cmake/make 存在冲突隐患；实际发生的是另一回事 —— Task 14 的 subagent 因 API 配额上限
+中途终止，文件已写完但**未做任何验证**。该文件随后由主会话逐项验证后才提交
+（编译零 warning、失败范围核对、失败原因抽查、sanitizer 全过）。
+
+教训：subagent 交回的产物在它自己没跑完验收步骤时，必须重跑一遍完整验收，不能只看它的
+报告。下次并行派发共享构建目录的任务，应让各 agent 用独立的 build 目录，或改为串行。
+
+### 下一步
+
+DUT 侧：按 `include/tl/master.h` 义务 7-9 与 `include/tl/slave.h` 义务 7-11 实现
+`src/master.cc` / `src/slave.cc`，目标 316/316 全绿。
+
+当前 24 条红给出的正是待实现清单，其中最典型的一条失败信息（`ArithmeticDataReturnsOldValue`）
+已经直接指出了现状：slave 把 `ArithmeticData` 当未知 opcode 回了
+`AccessAck{denied=1}`，monitor 随即报 `D_PAIRING`（`d_opcode=0 expected=1 for a_opcode=2`）。
