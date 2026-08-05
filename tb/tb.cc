@@ -63,6 +63,31 @@ int log2_if_pow2(uint32_t v) {
 // 语句引用 this 的非静态成员，而 push 正是 fixture 成员），所以把判断逻辑单独
 // 暴露出来，测试可以直接调用它。
 bool TlTb::validate_txn(const Txn& t, std::string* why) const {
+  // opcode 的 level 门控。放在最前面：一个 UL 链路上的 ArithmeticData 若被放行，
+  // monitor 会报 A_OPCODE，矛头指向 DUT，而错在调用方。
+  //
+  // op > 7 必须先挡掉再查表 —— kAInfo 只有 8 项，且 op & 7 会把 9 别名成
+  // PutPartialData（与 monitor 里同一条理由）。
+  const uint8_t op = static_cast<uint8_t>(t.opcode);
+  if (op > 7 || !level_allows(kAInfo[op].level, p_.level)) {
+    *why = "opcode=" + std::to_string(op) +
+           " 在 level=" + std::to_string(static_cast<uint8_t>(p_.level)) +
+           " 的链路上非法（Table 12/13；UH 的 2/3/5 需要 level=1）";
+    return false;
+  }
+
+  // param 范围。Get / Put* 的 param_max 是 0（保留位，Table 16-18）；
+  // Atomic / Intent 各有自己的命名空间上限（Table 23/25/27）。
+  //
+  // 挡在这里而不是只靠 monitor：一个越界 param 会一路走到 atomic_apply 的
+  // assert 并 abort 整个测试进程，丢掉其余用例的结果。
+  if (t.param > kAInfo[op].param_max) {
+    *why = "param=" + std::to_string(t.param) + " 超过 opcode=" +
+           std::to_string(op) + " 的上限 " +
+           std::to_string(kAInfo[op].param_max) + "（Table 23/25/27）";
+    return false;
+  }
+
   if (t.size > p_.max_size()) {
     std::string hint;
     const int guess = log2_if_pow2(t.size);

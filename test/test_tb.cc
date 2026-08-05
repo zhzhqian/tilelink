@@ -201,3 +201,90 @@ TEST_F(TbSelfTest, ValidateTxnAcceptsLegalTransactions) {
     EXPECT_TRUE(validate_txn(pp, &why)) << "mask=" << unsigned(m) << ": " << why;
   }
 }
+
+// ---- TL-UH：level 门控与 param 范围 ----
+
+TEST_F(TbSelfTest, ValidateTxnRejectsUhOpcodeOnUlLink) {
+  build(LinkParams{}, /*latency_n=*/1, /*depth=*/1);   // 默认 level = UL
+  std::string why;
+  for (OpA op : {OpA::ArithmeticData, OpA::LogicalData, OpA::Intent}) {
+    SCOPED_TRACE("opcode=" + std::to_string(static_cast<int>(op)));
+    Txn t;
+    t.opcode  = op;
+    t.address = 0x1000;
+    t.size    = 2;
+    EXPECT_FALSE(validate_txn(t, &why));
+    EXPECT_NE(why.find("level"), std::string::npos) << why;
+  }
+}
+
+TEST_F(TbSelfTest, ValidateTxnRejectsParamOutsideOpcodeNamespace) {
+  build(LinkParams{8, 4, Level::UH}, /*latency_n=*/1, /*depth=*/1);
+  std::string why;
+
+  // 三个命名空间的上限各不相同（Table 23/25/27）
+  const struct { OpA op; uint8_t bad; } cases[] = {
+    {OpA::ArithmeticData, 5},
+    {OpA::LogicalData,    4},
+    {OpA::Intent,         2},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE("opcode=" + std::to_string(static_cast<int>(c.op)));
+    Txn t;
+    t.opcode  = c.op;
+    t.param   = c.bad;
+    t.address = 0x1000;
+    t.size    = 2;
+    EXPECT_FALSE(validate_txn(t, &why));
+    EXPECT_NE(why.find("param"), std::string::npos) << why;
+  }
+
+  // Get / Put* 的 param 是保留位，非 0 同样要挡
+  Txn g;
+  g.opcode  = OpA::Get;
+  g.param   = 1;
+  g.address = 0x1000;
+  g.size    = 2;
+  EXPECT_FALSE(validate_txn(g, &why));
+}
+
+TEST_F(TbSelfTest, ValidateTxnAcceptsLegalUhTransactions) {
+  build(LinkParams{8, 4, Level::UH}, /*latency_n=*/1, /*depth=*/1);
+  std::string why;
+
+  // 全 param × size{2,3} × 合法 offset，含各命名空间的上限值
+  for (uint8_t param = 0; param <= 4; ++param) {
+    Txn t;
+    t.opcode  = OpA::ArithmeticData;
+    t.param   = param;
+    t.address = 0x1000;
+    t.size    = 2;
+    EXPECT_TRUE(validate_txn(t, &why)) << "Ari param=" << unsigned(param)
+                                       << ": " << why;
+  }
+  for (uint8_t param = 0; param <= 3; ++param) {
+    Txn t;
+    t.opcode  = OpA::LogicalData;
+    t.param   = param;
+    t.address = 0x1008;
+    t.size    = 3;
+    EXPECT_TRUE(validate_txn(t, &why)) << "Log param=" << unsigned(param)
+                                       << ": " << why;
+  }
+  for (uint8_t param = 0; param <= 1; ++param) {
+    Txn t;
+    t.opcode  = OpA::Intent;
+    t.param   = param;
+    t.address = 0x1004;
+    t.size    = 2;
+    EXPECT_TRUE(validate_txn(t, &why)) << "Intent param=" << unsigned(param)
+                                       << ": " << why;
+  }
+
+  // UL 的三条在 UH 链路上照旧合法
+  Txn g;
+  g.opcode  = OpA::Get;
+  g.address = 0x1000;
+  g.size    = 3;
+  EXPECT_TRUE(validate_txn(g, &why)) << why;
+}
