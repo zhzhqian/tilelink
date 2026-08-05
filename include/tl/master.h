@@ -50,6 +50,24 @@ namespace tl {
 //      d_cycle      = D 握手成立的周期（线上事件，= a_cycle + slave 延迟 N）
 //      retire_cycle = 本条被放入 done() 的周期（= d_cycle + 1，恒差 1 拍，
 //                     来自 D 寄存输入，与 N 无关）
+//
+// 7. Atomic（ArithmeticData / LogicalData）：
+//    * a_param 由 Txn::param 透传
+//    * a_mask 自行计算为 active_mask(p, address, size) —— **精确相等，不是子集**。
+//      Table 22/24 要求 a_size / a_address / a_mask "correspond with one another"
+//      且 HIGH 位 "naturally aligned and contiguous"；a_size 又被定义为操作数宽度，
+//      故在 size 与 address 给定时唯一满足的 mask 就是 active_mask。
+//    * a_data 为操作数
+//
+// 8. Intent：
+//    * a_mask 同样为 active_mask(p, address, size)
+//    * a_corrupt **必须为 0**（Table 26 "Reserved; must be 0"）
+//    * a_data 是 don't-care（Table 26 "Ignored; can be any value"），但建议驱动 0
+//      使波形可复现
+//
+// 9. level == Level::UL 时 push() 一个 UH opcode（2 / 3 / 5）必须 assert 崩掉。
+//    依据与 active_mask 对越界 size 的处理一致：静默发出去会被 monitor 报成
+//    A_OPCODE 违规，看起来像 monitor 或 slave 的锅，而真正的错误在调用方。
 
 class TlMaster {
  public:

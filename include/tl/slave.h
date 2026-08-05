@@ -47,6 +47,39 @@ namespace tl {
 //
 // 6. 响应必须在操作效果完成后才发出（§6.5："slaves only send a response
 //    message once the effect of the operation is completed"）。
+//
+// 7. ArithmeticData / LogicalData（in-range 且 size >= kMinAtomicSize）：
+//      响应 AccessAckData{data = **旧值**, denied = 0, corrupt = 0}
+//      内存写回运算结果，**只影响 active byte lane**
+//      d_size = a_size、d_source = a_source、d_param = 0
+//    运算宽度是 2^a_size 字节：1 字节 ADD 要模 256 回绕，MIN 要按 int8 比较。
+//    拿 64 位比较代替窄宽比较是本轮最容易踩的 bug。
+//
+// 8. Atomic 的 denied 情形（size < kMinAtomicSize、或范围外地址）：
+//      AccessAckData{denied = 1, corrupt = 1}（§7.2.5 + §4.4）
+//      内存**逐字节不变**（§4.4："nor change its contents"）
+//      **仍必须回声 d_size，不得降级成 AccessAck**（Table 15 的强制配对无 denied 例外）
+//
+// 9. Intent：
+//      in-range  -> HintAck{denied = 0, corrupt = 0}，**什么都不做**
+//                   （§8：hint "may always be safely ignored ... though the
+//                   recipient must still send an acknowledgement message"）
+//      范围外    -> HintAck{denied = 1, corrupt = 0}
+//      两种情况下 d_corrupt 都必须为 0，**即使 denied = 1**（Table 28 无条件）
+//      d_size = a_size（Table 28："2^n bytes were hinted about"）
+//      内存**逐字节不变**（§8："they never modify the value of data"）
+//
+// 10. 同地址多在途操作必须串行化（§6.5："there are only three visible states"）。
+//     实现上的含义：效果必须在 accept 时生效，**不能推迟到响应发出时**。否则两条
+//     同地址 ADD 1 会都返回旧值 0、内存终值 1 而非 2。
+//
+// 11. **绝不能因「level == UL 却收到 UH opcode」而 assert。**
+//     这个防御性断言会打死 StubMasterRealSlaveTb：该 fixture 的唯一用途就是让
+//     stub master 往真 slave 上注入任意信号，包括 UL 链路上的 ArithmeticData ——
+//     那种情况应当由 monitor 报 A_OPCODE，而不是让 slave 崩掉。assert 只加在
+//     TlMaster::push()（主动发起侧），不加在接收侧。
+//     这与「stub_master 手写 valid && ready 导致真 slave 被误判违反 §5 rule 2」
+//     是同一类事故：接收侧的过度防御会把测试基础设施本身变成故障源。
 
 struct ReqList {
   uint64_t timeout;
@@ -54,6 +87,14 @@ struct ReqList {
 };
 class TlSlave {
  public:
+  // 低于此宽度的 atomic 一律 denied。
+  //
+  // 暴露成公开常量而非让测试写死 2：写死会让「调整这个门槛」变成一次跨文件的
+  // 散弹式修改。注意这是**本 slave 实现**的能力边界，不是协议约束——spec 对
+  // atomic 的 a_size 没有下限，故 monitor **绝不能**把 size < 2 的 atomic
+  // 判成违规（详见 spec 文档 §6.3）。
+  static constexpr uint8_t kMinAtomicSize = 2;
+
   // [base, base + bytes) 之外的地址一律 denied。base 与 bytes 须按 p.w 对齐。
   TlSlave(const LinkParams& p, uint64_t base, uint64_t bytes,
           uint32_t latency_n, uint32_t depth = 1);
