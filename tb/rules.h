@@ -70,5 +70,12 @@ inline constexpr const char* kAStall =
     "A_STALL §5 rule 3i: a slave must eventually accept a presented A beat; "
     "the rule-3 exemption requires a higher-priority message in flight or "
     "unanswered, i.e. a non-empty outstanding table";
+
+// ---- TL-UH 新增 ----
+inline constexpr const char* kACorruptIntent =
+    "A_CORRUPT_INTENT Table 26: a_corrupt is reserved and must be 0 for Intent";
+inline constexpr const char* kDCorruptHintAck =
+    "D_CORRUPT_HINTACK Table 28: d_corrupt is reserved and must be 0 for "
+    "HintAck, unconditionally (denied is not an exception)";
 }  // namespace rule
 }  // namespace tl
