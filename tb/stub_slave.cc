@@ -1,5 +1,7 @@
 #include "stub_slave.h"
 
+#include "op_info.h"
+
 namespace tl {
 
 TlStubSlave::TlStubSlave(const LinkParams& p) : p_(p), a_gen_(ReadyPattern{}) {}
@@ -39,12 +41,14 @@ void TlStubSlave::tick() {
     accepted_.push_back(*A.sig);
     if (auto_respond_) {
       ChanD r;
-      // Table 15：配对是唯一的
-      r.opcode = (A.sig->opcode == OpA::Get) ? OpD::AccessAckData
-                                             : OpD::AccessAck;
+      // Table 15/21：配对是唯一的，从 op_info 表取。
+      // 硬编码 `Get ? AccessAckData : AccessAck` 会把 Intent 应答成 AccessAck，
+      // 于是真 master 被 monitor 判成违反 kDPairing —— 错在 stub，不在被测者。
+      const uint8_t aop = static_cast<uint8_t>(A.sig->opcode);
+      r.opcode = (aop <= 7) ? kAInfo[aop].response : OpD::AccessAck;
       r.size   = A.sig->size;     // §7.2.4/5 回声
       r.source = A.sig->source;   // §6.4 回声
-      r.param  = 0;               // Table 19/20 恒 0
+      r.param  = 0;               // Table 19/20/28 恒 0
       queue_.push_back(Pending{r, cycle_ + latency_n_});
     }
   }

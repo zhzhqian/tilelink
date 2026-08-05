@@ -137,6 +137,47 @@ TEST_F(StubSlaveTest, AutoRespondPairsOpcodesPerTable15) {
   EXPECT_EQ(s_->D.sig.opcode, OpD::AccessAck);  // Put* -> AccessAck
 }
 
+// auto_respond 之前硬编码 `Get ? AccessAckData : AccessAck`，那会把一条 Intent
+// 应答成 AccessAck 从而触发 kDPairing —— 而错在 stub，不在被测者。这与
+// 「stub_master 手写 valid && ready 打死 StubMasterRealSlaveTb」是同一类事故。
+TEST_F(StubSlaveTest, AutoRespondPairsAtomicWithAccessAckData) {
+  s_->set_auto_respond(0);
+  ChanA a;
+  a.opcode  = OpA::ArithmeticData;
+  a.param   = static_cast<uint8_t>(AriOp::ADD);
+  a.address = 0x1000;
+  a.size    = 2;
+  a.source  = 5;
+  a.data    = 1;
+  a.mask    = active_mask(p_, 0x1000, 2);
+  a_out_.sig   = a;
+  a_out_.valid = true;
+  tick();
+  ASSERT_TRUE(s_->D.valid);
+  EXPECT_EQ(s_->D.sig.opcode, OpD::AccessAckData);  // Table 21
+  EXPECT_EQ(s_->D.sig.size,   2);
+  EXPECT_EQ(s_->D.sig.source, 5u);
+}
+
+TEST_F(StubSlaveTest, AutoRespondPairsIntentWithHintAck) {
+  s_->set_auto_respond(0);
+  ChanA a;
+  a.opcode  = OpA::Intent;
+  a.param   = static_cast<uint8_t>(HintOp::PrefetchRead);
+  a.address = 0x1008;
+  a.size    = 3;
+  a.source  = 6;
+  a.mask    = active_mask(p_, 0x1008, 3);
+  a_out_.sig   = a;
+  a_out_.valid = true;
+  tick();
+  ASSERT_TRUE(s_->D.valid);
+  EXPECT_EQ(s_->D.sig.opcode, OpD::HintAck);  // Table 21：Intent -> HintAck
+  EXPECT_EQ(s_->D.sig.size,   3);             // Table 28 回声
+  EXPECT_EQ(s_->D.sig.source, 6u);
+  EXPECT_EQ(s_->D.sig.param,  0);             // Table 28 恒 0
+}
+
 TEST_F(StubSlaveTest, AutoRespondEchoesSourceAndSize) {
   s_->set_auto_respond(1);
   a_out_.sig   = legal_get(0x1004, 2, /*src=*/9);
@@ -444,4 +485,67 @@ TEST_F(StubTbSelfTest, ReportListsViolationsAndWaveformIsAvailableSeparately) {
   // 波形本身仍可单独取用
   EXPECT_NE(mon_->waveform().find("cycle"), std::string::npos);
   EXPECT_NE(mon_->waveform().find("a_data"), std::string::npos);
+}
+
+// ---- TL-UH：StubTb 的 legal_* helper ----
+
+// 这些 helper 是构造**非法** beat 的前提：一律先建合法的再手工覆写目标字段。
+// 直接给 helper 传非法参数会在其内部 active_mask 的 assert 里 abort，
+// 根本走不到 monitor。
+class StubUhHelperTest : public StubTb {};
+
+TEST_F(StubUhHelperTest, LegalArithHasExactMaskAndParam) {
+  build(LinkParams{8, 4, Level::UH});
+  const ChanA a = legal_arith(0x1000, 2, static_cast<uint8_t>(AriOp::ADD),
+                              0x11223344ull, /*src=*/1);
+  EXPECT_EQ(a.opcode, OpA::ArithmeticData);
+  EXPECT_EQ(a.param,  static_cast<uint8_t>(AriOp::ADD));
+  EXPECT_EQ(a.size,   2);
+  EXPECT_EQ(a.source, 1u);
+  EXPECT_EQ(a.data,   0x11223344ull);
+  // Table 22：mask 与 size/address 对应且自然对齐连续 -> 精确等于 active_mask
+  EXPECT_EQ(a.mask,   active_mask(p_, 0x1000, 2));
+  EXPECT_FALSE(a.corrupt);
+}
+
+TEST_F(StubUhHelperTest, LegalLogicHasExactMaskAndParam) {
+  build(LinkParams{8, 4, Level::UH});
+  const ChanA a = legal_logic(0x1008, 3, static_cast<uint8_t>(LogOp::SWAP),
+                              0xDEADBEEFull, /*src=*/2);
+  EXPECT_EQ(a.opcode, OpA::LogicalData);
+  EXPECT_EQ(a.param,  static_cast<uint8_t>(LogOp::SWAP));
+  EXPECT_EQ(a.mask,   active_mask(p_, 0x1008, 3));
+  EXPECT_FALSE(a.corrupt);
+}
+
+TEST_F(StubUhHelperTest, LegalIntentHasZeroCorruptAndExactMask) {
+  build(LinkParams{8, 4, Level::UH});
+  const ChanA a = legal_intent(0x1000, 2,
+                               static_cast<uint8_t>(HintOp::PrefetchWrite),
+                               /*src=*/3);
+  EXPECT_EQ(a.opcode, OpA::Intent);
+  EXPECT_EQ(a.param,  static_cast<uint8_t>(HintOp::PrefetchWrite));
+  EXPECT_EQ(a.mask,   active_mask(p_, 0x1000, 2));
+  // Table 26："a_corrupt is Reserved; must be 0"
+  EXPECT_FALSE(a.corrupt);
+}
+
+TEST_F(StubUhHelperTest, AckForCoversUhPairings) {
+  build(LinkParams{8, 4, Level::UH});
+  // Table 15/21：Atomic -> AccessAckData，Intent -> HintAck
+  EXPECT_EQ(ack_for(legal_arith(0x1000, 2, 4, 0, 0)).opcode,
+            OpD::AccessAckData);
+  EXPECT_EQ(ack_for(legal_logic(0x1000, 2, 3, 0, 0)).opcode,
+            OpD::AccessAckData);
+  EXPECT_EQ(ack_for(legal_intent(0x1000, 2, 0, 0)).opcode, OpD::HintAck);
+  // UL 的三条不能被改坏
+  EXPECT_EQ(ack_for(legal_get(0x1000, 2, 0)).opcode,       OpD::AccessAckData);
+  EXPECT_EQ(ack_for(legal_put_full(0x1000, 2, 0, 0)).opcode, OpD::AccessAck);
+  EXPECT_EQ(ack_for(legal_put_partial(0x1000, 2, 0x0F, 0)).opcode,
+            OpD::AccessAck);
+  // size 与 source 必须回声（§6.4 / §7.2.4-5）
+  const ChanA a = legal_intent(0x1008, 3, 1, /*src=*/7);
+  EXPECT_EQ(ack_for(a).size,   3);
+  EXPECT_EQ(ack_for(a).source, 7u);
+  EXPECT_EQ(ack_for(a).param,  0);
 }

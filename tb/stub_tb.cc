@@ -3,6 +3,8 @@
 #include <cstring>
 #include <iostream>
 
+#include "op_info.h"
+
 namespace tl {
 
 void StubTb::build(const LinkParams& p, WatchdogLimits w) {
@@ -81,11 +83,59 @@ ChanA StubTb::legal_put_partial(uint64_t addr, uint8_t size, mask_t mask,
   return a;
 }
 
+ChanA StubTb::legal_arith(uint64_t addr, uint8_t size, uint8_t param,
+                          data_t data, uint32_t src) const {
+  ChanA a;
+  a.opcode  = OpA::ArithmeticData;
+  a.param   = param;
+  a.address = addr;
+  a.size    = size;
+  a.source  = src;
+  a.data    = data;
+  // Table 22：a_size / a_address / a_mask 必须相互对应，且 HIGH 位自然对齐
+  // 且连续 -> 精确等于 active_mask，与 Get / PutFullData 同规则。
+  a.mask    = active_mask(p_, addr, size);
+  return a;
+}
+
+ChanA StubTb::legal_logic(uint64_t addr, uint8_t size, uint8_t param,
+                          data_t data, uint32_t src) const {
+  ChanA a;
+  a.opcode  = OpA::LogicalData;
+  a.param   = param;
+  a.address = addr;
+  a.size    = size;
+  a.source  = src;
+  a.data    = data;
+  a.mask    = active_mask(p_, addr, size);   // Table 24，同上
+  return a;
+}
+
+ChanA StubTb::legal_intent(uint64_t addr, uint8_t size, uint8_t param,
+                           uint32_t src) const {
+  ChanA a;
+  a.opcode  = OpA::Intent;
+  a.param   = param;
+  a.address = addr;
+  a.size    = size;
+  a.source  = src;
+  a.mask    = active_mask(p_, addr, size);   // Table 26
+  // a_data 是 don't-care（Table 26 "Ignored; can be any value"），驱动 0
+  // 使波形可复现。a_corrupt 保持默认 false —— Table 26 规定它是保留位。
+  a.data    = 0;
+  return a;
+}
+
 ChanD StubTb::ack_for(const ChanA& a) const {
   ChanD d;
-  d.opcode = (a.opcode == OpA::Get) ? OpD::AccessAckData : OpD::AccessAck;
-  d.size   = a.size;
-  d.source = a.source;
+  // Table 15/21 的强制配对从 op_info 表取，不再硬编码。
+  // 加了 Atomic 与 Intent 之后，硬编码的 `Get ? AccessAckData : AccessAck`
+  // 会把 Intent 应答成 AccessAck 从而触发 kDPairing —— 错在 helper，不在被测者。
+  const uint8_t op = static_cast<uint8_t>(a.opcode);
+  d.opcode = (op <= 7) ? kAInfo[op].response : OpD::AccessAck;
+  d.size   = a.size;     // §7.2.4/5 回声
+  d.source = a.source;   // §6.4 回声
+  d.param  = 0;          // Table 19/20/28 恒 0
   return d;
 }
 

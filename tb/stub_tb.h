@@ -66,6 +66,15 @@ class StubTb : public ::testing::Test {
   ChanA legal_put_partial(uint64_t addr, uint8_t size, mask_t mask,
                           uint32_t src = 0) const;
 
+  // TL-UH。param 用 uint8_t 而非 AriOp/LogOp/HintOp：负向用例要能传越界值
+  // （如 ArithmeticData 的 5）来触发 param 范围违规，而枚举类型传不进去。
+  ChanA legal_arith(uint64_t addr, uint8_t size, uint8_t param, data_t data,
+                    uint32_t src = 0) const;
+  ChanA legal_logic(uint64_t addr, uint8_t size, uint8_t param, data_t data,
+                    uint32_t src = 0) const;
+  ChanA legal_intent(uint64_t addr, uint8_t size, uint8_t param,
+                     uint32_t src = 0) const;
+
   // 按 Table 15 构造该请求的唯一合法响应。
   ChanD ack_for(const ChanA& a) const;
 
