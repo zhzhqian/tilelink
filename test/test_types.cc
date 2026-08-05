@@ -210,3 +210,44 @@ TEST(TypesTest, TxnParamDefaultsToZero) {
   // Get / Put* 的 a_param 恒 0（Table 16-18），默认值必须直接可用。
   EXPECT_EQ(Txn{}.param, 0);
 }
+
+// ---- Txn <-> ChanA 的 param 往返 ----
+
+// Part 1 给 Txn 加了 param，但 from_txn / to_txn 当时没跟着改。两侧 DUT
+// （src/master.cc 的 from_txn、src/slave.cc 的 to_txn）都走这两个函数，漏一行
+// 就意味着每条 atomic 都以 a_param = 0（MIN）上线，且 monitor 判它合法
+// ——失败信息会指向 ALU，而错在搬运。
+TEST(TypesTest, ChanAFromTxnCarriesParam) {
+  Txn t;
+  t.opcode  = OpA::ArithmeticData;
+  t.param   = static_cast<uint8_t>(AriOp::ADD);
+  t.address = 0x1000;
+  t.size    = 2;
+  t.source  = 3;
+  t.data    = 0x11223344ull;
+  t.mask    = active_mask(LinkParams{}, 0x1000, 2);
+
+  ChanA a;
+  a.from_txn(t);
+  EXPECT_EQ(a.param,   static_cast<uint8_t>(AriOp::ADD));
+  EXPECT_EQ(a.opcode,  OpA::ArithmeticData);
+  EXPECT_EQ(a.size,    2);
+  EXPECT_EQ(a.source,  3u);
+  EXPECT_EQ(a.address, 0x1000ull);
+  EXPECT_EQ(a.data,    0x11223344ull);
+}
+
+TEST(TypesTest, ChanAToTxnCarriesParam) {
+  ChanA a;
+  a.opcode  = OpA::Intent;
+  a.param   = static_cast<uint8_t>(HintOp::PrefetchWrite);
+  a.address = 0x1008;
+  a.size    = 3;
+  a.source  = 5;
+
+  const Txn t = a.to_txn();
+  EXPECT_EQ(t.param,  static_cast<uint8_t>(HintOp::PrefetchWrite));
+  EXPECT_EQ(t.opcode, OpA::Intent);
+  EXPECT_EQ(t.size,   3);
+  EXPECT_EQ(t.source, 5u);
+}

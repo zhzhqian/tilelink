@@ -123,6 +123,7 @@ struct ChanA {
     pkt.opcode = opcode;
     pkt.size = size;
     pkt.corrupt = corrupt;
+    pkt.param = param;   // Part 1 加了字段却漏了这一行；见 test_types.cc 的说明
     return pkt;
   }
   void from_txn(Txn &tx) {
@@ -133,6 +134,7 @@ struct ChanA {
     opcode = tx.opcode;
     size = tx.size;
     corrupt = tx.corrupt;
+    param = tx.param;    // 同上。漏了它每条 atomic 都会以 a_param = 0 上线
   }
 };
 
