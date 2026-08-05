@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "op_info.h"
 #include "rules.h"
 #include "tl/port.h"
 #include "tl/types.h"

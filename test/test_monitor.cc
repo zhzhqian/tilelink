@@ -618,3 +618,28 @@ TEST_F(MonitorTest, AnsweredRequestNeverTripsProgressWatchdog) {
   idle(50);
   EXPECT_EQ(nviol(), 0u);
 }
+
+// opcode 是 3-bit 域，取值 > 7 物理上不可表示，但 stub 能构造出来。
+// 表驱动实现若用 kAInfo[op & 7] 索引，opcode 9 会被别名成 1（PutPartialData）
+// 从而**漏报**违规 —— 而重构前的 `op != 0 && op != 1 && op != 4` 是会报的。
+// 这两条钉住「查表前必须先挡 op > 7」。
+TEST_F(MonitorTest, AOpcodeAboveSevenIsReported) {
+  ChanA a = legal_get(0x1000, 3);
+  a.opcode = static_cast<OpA>(9);   // 9 & 7 == 1 == PutPartialData
+  fire_a(a);
+  EXPECT_STREQ(last().rule, rule::kAOpcode);
+}
+
+TEST_F(MonitorTest, DOpcodeAboveSevenIsReported) {
+  ChanA a = legal_get(0x1000, 3);
+  fire_a(a);
+  ASSERT_EQ(nviol(), 0u);           // 请求本身合法
+  ChanD d = ack_for(a);
+  d.opcode = static_cast<OpD>(9);   // 9 & 7 == 1 == AccessAckData（本该合法）
+  fire_d(d);
+  // 用 GE + [0] 而非 EQ(1)：opcode 9 同时也不是 Get 的强制响应，故 kDPairing
+  // 一并触发，共 2 条。这与紧邻的 DetectsIllegalDOpcodeFromHigherConformanceLevel
+  // 同风格 —— 断言"第一条是 D_OPCODE"，而不去钉住级联出来的条数。
+  ASSERT_GE(nviol(), 1u);
+  EXPECT_STREQ(mon_->violations()[0].rule, rule::kDOpcode);
+}

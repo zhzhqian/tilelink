@@ -36,14 +36,45 @@ void TlMonitor::fail(uint64_t cycle, const char* r, std::string detail) {
   v_.push_back(Violation{cycle, r, std::move(detail)});
 }
 
+// op > 7 时顶替表项的「该编码不存在」占位行。
+//
+// a_opcode / d_opcode 都是 3-bit 域，取值 > 7 物理上不可表示，但 stub 能构造
+// 出来。**绝不能用 kAInfo[op & 7] 索引**：那会把 opcode 9 别名成 1
+// （PutPartialData）从而漏报违规。Monitor{A,D}OpcodeAboveSevenIsReported
+// 两条测试钉着这一点。
+//
+// 用占位行而非 early return，有两个理由：
+//   1. Level::None 让 level_allows 必然为假，自动报出 OPCODE 违规；param_max=0
+//      与 corrupt_rule=nullptr 又让后续两项检查的行为与重构前逐字一致。
+//   2. early return 会跳过 check_a 末尾的 out_ 登记与 check_d 末尾的 out_.erase。
+//      一个 opcode 非法的请求在线上照样占着 source id、照样会被应答 —— 不登记
+//      会让它的合法响应被误报成 D_SOURCE_ECHO，不退休会让该 source 复用时再报
+//      一次 A_SOURCE_UNIQUE。这正是本文件另外两处注释所反对的「把一个错误级联
+//      成两个」。
+constexpr AOpInfo kUnrepresentableA{"?",     Level::None, false, 0,
+                                    nullptr, OpD::AccessAck};
+constexpr DOpInfo kUnrepresentableD{"?", Level::None, false, 0, nullptr};
+
 void TlMonitor::check_a(uint64_t cycle, const ChanA& s) {
   const uint8_t op = static_cast<uint8_t>(s.opcode);
-  if (op != 0 && op != 1 && op != 4) {
-    fail(cycle, rule::kAOpcode, "a_opcode=" + dec(op));
+  const AOpInfo& info = (op <= 7) ? kAInfo[op] : kUnrepresentableA;
+
+  if (!level_allows(info.level, p_.level)) {
+    fail(cycle, rule::kAOpcode,
+         "a_opcode=" + dec(op) +
+             (op > 7 ? " exceeds the 3-bit a_opcode field"
+                     : " (" + std::string(info.name) + ") requires level " +
+                           dec(static_cast<uint8_t>(info.level)) +
+                           " but link level is " +
+                           dec(static_cast<uint8_t>(p_.level))));
   }
 
-  if (s.param != 0) {
-    fail(cycle, rule::kAParam, "a_param=" + dec(s.param));
+  // param_max == 0 的消息（Get / Put*）报 A_PARAM，与重构前完全一致；
+  // Atomic / Intent 的越界 param 目前也复用该常量。
+  if (s.param > info.param_max) {
+    fail(cycle, rule::kAParam,
+         "a_param=" + dec(s.param) + " max=" + dec(info.param_max) +
+             " for a_opcode=" + dec(op));
   }
 
   const bool size_ok = s.size <= p_.max_size();
@@ -81,8 +112,10 @@ void TlMonitor::check_a(uint64_t cycle, const ChanA& s) {
     }
   }
 
-  if (s.opcode == OpA::Get && s.corrupt) {
-    fail(cycle, rule::kACorruptGet, "a_corrupt=1");
+  // 不带数据 payload 的消息，其 corrupt 是保留位。各消息的 Table 出处不同，
+  // 故规则常量从表里取（Get -> Table 16，Intent -> Table 26）。
+  if (!info.carries_data && s.corrupt && info.corrupt_rule != nullptr) {
+    fail(cycle, info.corrupt_rule, "a_corrupt=1");
   }
 
   auto it = out_.find(s.source);
@@ -101,22 +134,33 @@ void TlMonitor::check_a(uint64_t cycle, const ChanA& s) {
 
 void TlMonitor::check_d(uint64_t cycle, const ChanD& s) {
   const uint8_t op = static_cast<uint8_t>(s.opcode);
-  if (op != 0 && op != 1) {
-    fail(cycle, rule::kDOpcode, "d_opcode=" + dec(op));
+  const DOpInfo& info = (op <= 7) ? kDInfo[op] : kUnrepresentableD;
+
+  if (!level_allows(info.level, p_.level)) {
+    fail(cycle, rule::kDOpcode,
+         "d_opcode=" + dec(op) +
+             (op > 7 ? " exceeds the 3-bit d_opcode field"
+                     : " (" + std::string(info.name) + ") requires level " +
+                           dec(static_cast<uint8_t>(info.level)) +
+                           " but link level is " +
+                           dec(static_cast<uint8_t>(p_.level))));
   }
 
-  if (s.param != 0) {
+  if (s.param > info.param_max) {
     fail(cycle, rule::kDParam, "d_param=" + dec(s.param));
   }
 
-  // Table 19 的 d_corrupt 恒 0 是无条件的：denied 的 AccessAck 仍须 corrupt=0。
-  // 故此处不可写成通用的 denied => corrupt。
-  if (s.opcode == OpD::AccessAck && s.corrupt) {
-    fail(cycle, rule::kDCorruptAccessAck,
+  // 不带数据的响应，corrupt 是无条件保留位 —— denied 不是豁免。
+  // AccessAck 引 Table 19、HintAck 引 Table 28，故规则常量从表取。
+  if (!info.carries_data && s.corrupt && info.corrupt_rule != nullptr) {
+    fail(cycle, info.corrupt_rule,
          "d_corrupt=1 d_denied=" + dec(s.denied ? 1 : 0));
   }
 
-  if (s.opcode == OpD::AccessAckData && s.denied && !s.corrupt) {
+  // §4.4："When a response message that carries data is denied, it must mark
+  // all beats of the message as corrupt." 用 carries_data 而非枚举比较，
+  // 语义与 spec 原文一一对应。
+  if (info.carries_data && s.denied && !s.corrupt) {
     fail(cycle, rule::kDDeniedNeedsCorrupt, "d_denied=1 d_corrupt=0");
   }
 
@@ -137,13 +181,18 @@ void TlMonitor::check_d(uint64_t cycle, const ChanD& s) {
          "d_cycle=" + dec(cycle) + " a_cycle=" + dec(req.a_cycle));
   }
 
-  const OpD want =
-      (req.opcode == OpA::Get) ? OpD::AccessAckData : OpD::AccessAck;
+  // Table 15 的强制配对从 A 表取。
+  //
+  // 注意 req.opcode 可能本身就非法（check_a 报了违规但仍把它登记进在途表，
+  // 见上方 out_ 覆盖策略的注释）。此时 want 取到的是占位值，与重构前
+  // `(req.opcode == OpA::Get) ? AccessAckData : AccessAck` 的行为一致，
+  // 不引入新的误报。
+  const uint8_t rop = static_cast<uint8_t>(req.opcode);
+  const OpD want = (rop <= 7) ? kAInfo[rop].response : OpD::AccessAck;
   if (s.opcode != want) {
     fail(cycle, rule::kDPairing,
          "d_opcode=" + dec(op) + " expected=" +
-             dec(static_cast<uint8_t>(want)) + " for a_opcode=" +
-             dec(static_cast<uint8_t>(req.opcode)));
+             dec(static_cast<uint8_t>(want)) + " for a_opcode=" + dec(rop));
   }
 
   if (s.size != req.size) {
