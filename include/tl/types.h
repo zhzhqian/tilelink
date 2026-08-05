@@ -6,10 +6,41 @@
 
 namespace tl {
 
+// conformance level。两个用途：
+//   1. LinkParams::level 声明本链路的级别
+//   2. OpInfo 表标注「该 opcode 由哪一级引入」
+//
+// Level::None 必须是最大的枚举子。合法性判据是
+//   op_level != None && op_level <= link_level
+// 若 None 排在中间，一个「该编码不存在」的 opcode 会在更高级别下被误判为合法。
+// tb/op_info.h 里有 static_assert 钉住这个序，test_types.cc 有运行时镜像。
+enum class Level : uint8_t { UL = 0, UH = 1, C = 2, None = 3 };
+
 // Table 12 / 13：A、D 通道 opcode 命名空间独立。
-// TL-UL 仅使用下列取值；A 的 2,3,5 属 TL-UH，6,7 属 TL-C。
-enum class OpA : uint8_t { PutFullData = 0, PutPartialData = 1, Get = 4 };
-enum class OpD : uint8_t { AccessAck = 0, AccessAckData = 1 };
+// 6、7 属 TL-C，本项目尚未实现，故不给枚举子——monitor 靠 OpInfo 表判它们非法。
+enum class OpA : uint8_t {
+  PutFullData    = 0,
+  PutPartialData = 1,
+  ArithmeticData = 2,  // TL-UH。注意 Table 13 印作 "ArithmeticLogic"，
+                       // 而 Table 12 / Table 21 / §8.2.1 一律作 ArithmeticData
+  LogicalData    = 3,  // TL-UH
+  Get            = 4,
+  Intent         = 5,  // TL-UH
+};
+enum class OpD : uint8_t {
+  AccessAck     = 0,
+  AccessAckData = 1,
+  HintAck       = 2,   // TL-UH
+};
+
+// a_param 的三个**互不相干**的命名空间（Table 23 / 25 / 27）。
+//
+// 做成三个 enum 而非一个，是因为 param = 2 在 ArithmeticData 下是 MINU、在
+// LogicalData 下是 AND、在 Intent 下越界。混用不产生任何编译期诊断，而
+// 「MINU 当成 AND 执行」在数值上很容易巧合通过一部分用例。
+enum class AriOp  : uint8_t { MIN = 0, MAX = 1, MINU = 2, MAXU = 3, ADD = 4 };
+enum class LogOp  : uint8_t { XOR = 0, OR  = 1, AND  = 2, SWAP = 3 };
+enum class HintOp : uint8_t { PrefetchRead = 0, PrefetchWrite = 1 };
 
 // TL-UL 严格单 beat（§7："every message fits within a single beat; there are
 // no bursts"），故 data 恰好一拍。先按 w <= 8 定（YAGNI）。
@@ -23,6 +54,7 @@ using data_t = uint64_t;  // little-endian naturally aligned（§4.5）
 struct LinkParams {
   uint32_t w = 8;  // 数据总线字节宽，须为 2 的幂
   uint32_t o = 4;  // source 位宽 -> 16 个 ID
+  Level level = Level::UL;  // 追加到末尾；默认 UL 使现有用例语义不变
 
   // a_size 上限（§7.2.1-3："in TL-UL, a_size cannot be larger than the width
   // of the physical data bus"）。
@@ -46,6 +78,15 @@ struct Txn {
   uint64_t    a_cycle      = 0;  // A 握手成立的周期
   uint64_t    d_cycle      = 0;  // D 握手成立的周期（线上事件，= a_cycle + N）
   uint64_t    retire_cycle = 0;  // master 放入 done() 的周期（恒 = d_cycle + 1）
+
+  // a_param。Get / PutFullData / PutPartialData 恒 0（Table 16-18）；
+  // ArithmeticData / LogicalData 存 ALU 操作码（Table 23/25）；
+  // Intent 存意图编码（Table 27）。
+  //
+  // 位置：**追加到末尾**，而非按 ChanA 的字段序插在 opcode 之后。后者可读性更好，
+  // 但违反本仓库「新增字段一律追加到末尾」的约定。虽然目前没有任何一处对 Txn 做
+  // 位置聚合初始化，安全性不该建立在「现在恰好没人这么写」上。
+  uint8_t param = 0;
 };
 
 // 注意：a_cycle / d_cycle / retire_cycle 三个字段类型相同且相邻，编译器无法区分。

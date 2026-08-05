@@ -165,3 +165,48 @@ TEST(ActiveMaskDeathTest, NonPowerOfTwoBusWidthAborts) {
   EXPECT_DEATH(active_mask(zero, 0x1000, 0), "power of two");
 }
 #endif  // NDEBUG
+
+// ---- TL-UH：Level 与新 opcode ----
+
+TEST(TypesTest, LevelNoneIsLargestEnumerator) {
+  // level_allows() 依赖这个序：None 必须大于任何真实 conformance level，
+  // 否则「该编码不存在」会被当成「某个级别下合法」。
+  EXPECT_LT(static_cast<uint8_t>(Level::UL), static_cast<uint8_t>(Level::UH));
+  EXPECT_LT(static_cast<uint8_t>(Level::UH), static_cast<uint8_t>(Level::C));
+  EXPECT_LT(static_cast<uint8_t>(Level::C),  static_cast<uint8_t>(Level::None));
+}
+
+TEST(TypesTest, LinkParamsDefaultsToUl) {
+  // 默认 UL 是现有 213 条用例语义不变的前提。
+  EXPECT_EQ(LinkParams{}.level, Level::UL);
+}
+
+TEST(TypesTest, UhOpcodeValuesMatchTable13) {
+  EXPECT_EQ(static_cast<uint8_t>(OpA::ArithmeticData), 2);
+  EXPECT_EQ(static_cast<uint8_t>(OpA::LogicalData),    3);
+  EXPECT_EQ(static_cast<uint8_t>(OpA::Intent),         5);
+  EXPECT_EQ(static_cast<uint8_t>(OpD::HintAck),        2);
+}
+
+TEST(TypesTest, AtomicParamValuesMatchTable23And25) {
+  EXPECT_EQ(static_cast<uint8_t>(AriOp::MIN),  0);
+  EXPECT_EQ(static_cast<uint8_t>(AriOp::MAX),  1);
+  EXPECT_EQ(static_cast<uint8_t>(AriOp::MINU), 2);
+  EXPECT_EQ(static_cast<uint8_t>(AriOp::MAXU), 3);
+  EXPECT_EQ(static_cast<uint8_t>(AriOp::ADD),  4);
+
+  EXPECT_EQ(static_cast<uint8_t>(LogOp::XOR),  0);
+  EXPECT_EQ(static_cast<uint8_t>(LogOp::OR),   1);
+  EXPECT_EQ(static_cast<uint8_t>(LogOp::AND),  2);
+  EXPECT_EQ(static_cast<uint8_t>(LogOp::SWAP), 3);
+}
+
+TEST(TypesTest, IntentParamValuesMatchTable27) {
+  EXPECT_EQ(static_cast<uint8_t>(HintOp::PrefetchRead),  0);
+  EXPECT_EQ(static_cast<uint8_t>(HintOp::PrefetchWrite), 1);
+}
+
+TEST(TypesTest, TxnParamDefaultsToZero) {
+  // Get / Put* 的 a_param 恒 0（Table 16-18），默认值必须直接可用。
+  EXPECT_EQ(Txn{}.param, 0);
+}
