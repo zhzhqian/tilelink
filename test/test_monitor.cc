@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "monitor.h"
+#include "op_info.h"
 #include "tl/port.h"
 #include "tl/types.h"
 
@@ -642,4 +643,26 @@ TEST_F(MonitorTest, DOpcodeAboveSevenIsReported) {
   // 同风格 —— 断言"第一条是 D_OPCODE"，而不去钉住级联出来的条数。
   ASSERT_GE(nviol(), 1u);
   EXPECT_STREQ(mon_->violations()[0].rule, rule::kDOpcode);
+}
+
+// 现有注释「a_param 刻意省略：恒 0」的前提在 UH 下失效：一条 atomic 的波形不带
+// param，就分辨不出它是 ADD 还是 SWAP，而失败时最需要的恰是这个信息。
+TEST_F(MonitorTest, WaveformShowsAParamColumn) {
+  ChanA a = legal_get(0x1000, 3);
+  fire_a(a);
+  const std::string w = mon_->waveform();
+  EXPECT_NE(w.find("a_prm"), std::string::npos) << w;
+}
+
+// 名字表曾经有两份（monitor.cc 的 kOpA/kOpD 与 op_info 的 name），残留的
+// "?2" "?3" "?5" 就是它漂掉的证据。这条钉住只剩一份。
+TEST_F(MonitorTest, WaveformUsesOpInfoNames) {
+  ChanA a = legal_get(0x1000, 3);
+  fire_a(a);
+  const std::string w = mon_->waveform();
+  EXPECT_NE(w.find(kAInfo[static_cast<uint8_t>(OpA::Get)].name),
+            std::string::npos) << w;
+  EXPECT_EQ(w.find("?2"), std::string::npos) << w;
+  EXPECT_EQ(w.find("?3"), std::string::npos) << w;
+  EXPECT_EQ(w.find("?5"), std::string::npos) << w;
 }

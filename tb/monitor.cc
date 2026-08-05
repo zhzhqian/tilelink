@@ -309,10 +309,13 @@ void TlMonitor::sample(uint64_t cycle) {
 }
 
 std::string TlMonitor::waveform() const {
-  static const char* kOpA[8] = {"PutFull", "PutPart", "?2",  "?3",
-                                "Get",     "?5",      "?6",  "?7"};
-  static const char* kOpD[8] = {"Ack", "AckDat", "?2", "?3",
-                                "?4",  "?5",     "?6", "?7"};
+  // 名字来自 kAInfo / kDInfo，不再在此处硬编码第二份。
+  //
+  // 这里的 `& 7` 是**正确**的：它只防止越界索引，一个不可表示的 opcode 显示成
+  // 什么名字无关紧要，该 opcode 的违规已由 check_a / check_d 报出。
+  // **合法性判定处绝不能用 `& 7`** —— 那会把 opcode 9 别名成 PutPartialData
+  // 从而漏报，Monitor{A,D}OpcodeAboveSevenIsReported 两条守卫正是钉这个区别。
+  //
   // 两个分支的字段宽度必须逐列一致，否则 valid/invalid 两种行的分隔符对不齐，
   // 而这份转储的唯一用途就是被人眼扫读。
   //
@@ -325,20 +328,26 @@ std::string TlMonitor::waveform() const {
   //     violation 的 detail 只给出 d_source，而"这个 id 到底有没有在 A 侧被登记
   //     过"恰恰只能在波形里看。它排在 a_op 之后、与 d_src 同序，便于左右对照。
   //
-  // a_param / d_sink 则刻意省略：前者恒 0、后者 TL-UL don't-care，各有专门的规则
-  // 常量在检查，占一列只会挤掉真正有自由度的字段。
+  //   * a_prm  —— UH 下 a_param 携带 ALU 操作码，是失败时最关键的信息之一：
+  //     一条 atomic 的波形不带 param，就分辨不出它是 ADD 还是 SWAP。UL 时代
+  //     它恒 0，故曾被刻意省略，那个前提现已失效。
+  //
+  // d_sink 仍刻意省略：UL/UH 下 don't-care，占一列只会挤掉真正有自由度的字段。
   std::string s =
-      "cycle  a_val a_rdy a_op     a_src a_addr     a_size a_mask a_data             | "
+      "cycle  a_val a_rdy a_op     a_prm a_src a_addr     a_size a_mask "
+      "a_data             | "
       "d_val d_rdy d_op    d_src d_size d_den d_cor d_data\n";
   for (size_t k = 0; k < wave_.size(); ++k) {
     const Beat& b = wave_[(wave_head_ + k) % wave_.size()];
     char line[256];
     if (b.a_valid) {
       std::snprintf(line, sizeof line,
-                    "%6llu   %d     %d   %-8s %-5u 0x%08llx %-6u 0x%02x   0x%016llx | ",
+                    "%6llu   %d     %d   %-8s %-5u %-5u 0x%08llx %-6u 0x%02x   "
+                    "0x%016llx | ",
                     static_cast<unsigned long long>(b.cycle), b.a_valid ? 1 : 0,
                     b.a_ready ? 1 : 0,
-                    kOpA[static_cast<uint8_t>(b.a.opcode) & 7],
+                    kAInfo[static_cast<uint8_t>(b.a.opcode) & 7].name,
+                    static_cast<unsigned>(b.a.param),
                     static_cast<unsigned>(b.a.source),
                     static_cast<unsigned long long>(b.a.address),
                     static_cast<unsigned>(b.a.size),
@@ -346,16 +355,17 @@ std::string TlMonitor::waveform() const {
                     static_cast<unsigned long long>(b.a.data));
     } else {
       std::snprintf(line, sizeof line,
-                    "%6llu   0     %d   %-8s %-5s %-10s %-6s %-6s %-18s | ",
+                    "%6llu   0     %d   %-8s %-5s %-5s %-10s %-6s %-6s %-18s | ",
                     static_cast<unsigned long long>(b.cycle),
-                    b.a_ready ? 1 : 0, "-", "-", "-", "-", "-", "-");
+                    b.a_ready ? 1 : 0, "-", "-", "-", "-", "-", "-", "-");
     }
     s += line;
     if (b.d_valid) {
       std::snprintf(line, sizeof line,
                     "  %d     %d   %-7s %-5u %-6u %-5d %-5d 0x%016llx\n",
                     b.d_valid ? 1 : 0, b.d_ready ? 1 : 0,
-                    kOpD[static_cast<uint8_t>(b.d.opcode) & 7], b.d.source,
+                    kDInfo[static_cast<uint8_t>(b.d.opcode) & 7].name,
+                    b.d.source,
                     static_cast<unsigned>(b.d.size), b.d.denied ? 1 : 0,
                     b.d.corrupt ? 1 : 0,
                     static_cast<unsigned long long>(b.d.data));
