@@ -3,7 +3,10 @@
 #include <cstring>
 #include <memory>
 
+#include "atomic_model.h"
+#include "op_info.h"
 #include "scoreboard.h"
+#include "tl/slave.h"
 #include "tl/types.h"
 
 using namespace tl;
@@ -34,11 +37,15 @@ class ScoreboardTest : public ::testing::Test {
     Rsp r;
     r.txn_index = idx;
     r.source    = 0;
-    r.opcode    = (t.opcode == OpA::Get) ? OpD::AccessAckData : OpD::AccessAck;
+    // Table 15/21 的强制配对从 op_info 表取。硬编码 `Get ? AckData : Ack` 会把
+    // Intent 应答成 AccessAck —— scoreboard 虽然按 Txn::opcode 分派、不读
+    // Rsp::opcode，但一个自相矛盾的 Rsp 会让后来读这段代码的人误判 hint 的配对。
+    r.opcode    = kAInfo[static_cast<uint8_t>(t.opcode)].response;
     r.size      = t.size;
     r.data      = data;
     r.denied    = denied;
-    r.corrupt   = denied && (t.opcode == OpA::Get);
+    // §4.4：带数据的响应被 denied 时必须整条标 corrupt；不带数据的恒 0。
+    r.corrupt   = denied && kDInfo[static_cast<uint8_t>(r.opcode)].carries_data;
     return r;
   }
 
@@ -276,4 +283,162 @@ TEST_F(ScoreboardTest, UnknownTxnIndexIsRecorded) {
   sb_->check(ack(/*idx=*/999, t));
   ASSERT_EQ(nmis(), 1u);
   EXPECT_NE(sb_->mismatches()[0].find("999"), std::string::npos);
+}
+
+// ================= TL-UH：atomic 与 hint =================
+
+TEST_F(ScoreboardTest, AtomicWrongOldValueIsReported) {
+  // 未经负向验证的 scoreboard 与未经负向验证的 checker 一样等于没有。
+  const uint8_t init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, init);
+
+  Txn t;
+  t.opcode  = OpA::ArithmeticData;
+  t.param   = static_cast<uint8_t>(AriOp::ADD);
+  t.address = 0x1000;
+  t.size    = 2;                     // 低 4 字节 -> 旧值 0x44332211
+  t.data    = 1;
+  const size_t i = submit(t);
+
+  sb_->check(ack(i, t, /*data=*/0xDEADBEEFull));   // 旧值错误
+  ASSERT_EQ(nmis(), 1u);
+}
+
+TEST_F(ScoreboardTest, AtomicAppliesWriteBack) {
+  const uint8_t init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, init);
+
+  Txn a;
+  a.opcode  = OpA::ArithmeticData;
+  a.param   = static_cast<uint8_t>(AriOp::ADD);
+  a.address = 0x1000;
+  a.size    = 2;
+  a.data    = 1;
+  const size_t ia = submit(a);
+  sb_->check(ack(ia, a, /*data=*/0x44332211ull));  // 响应必须是**旧值**
+  ASSERT_EQ(nmis(), 0u);
+
+  // 参考内存现在必须是 0x44332212
+  Txn g;
+  g.opcode  = OpA::Get;
+  g.address = 0x1000;
+  g.size    = 2;
+  const size_t ig = submit(g);
+  sb_->check(ack(ig, g, /*data=*/0x44332212ull));
+  EXPECT_EQ(nmis(), 0u);
+}
+
+TEST_F(ScoreboardTest, AtomicOnlyWritesActiveLanes) {
+  const uint8_t init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, init);
+
+  Txn a;
+  a.opcode  = OpA::LogicalData;
+  a.param   = static_cast<uint8_t>(LogOp::SWAP);
+  a.address = 0x1000;
+  a.size    = 2;                     // 只碰 lane 0..3
+  a.data    = 0xFFFFFFFFull;
+  const size_t ia = submit(a);
+  sb_->check(ack(ia, a, /*data=*/0x44332211ull));
+  ASSERT_EQ(nmis(), 0u);
+
+  // 高 4 字节必须**逐字节**不变
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  const uint8_t want[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0x55, 0x66, 0x77, 0x88};
+  EXPECT_EQ(std::memcmp(out, want, 8), 0);
+}
+
+TEST_F(ScoreboardTest, DeniedAtomicDoesNotWrite) {
+  const uint8_t init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, init);
+
+  Txn a;
+  a.opcode  = OpA::ArithmeticData;
+  a.param   = static_cast<uint8_t>(AriOp::ADD);
+  a.address = kBase + kBytes;        // 越界 -> 合法地被 denied
+  a.size    = 2;
+  a.data    = 1;
+  const size_t ia = submit(a);
+  sb_->check(ack(ia, a, /*data=*/0, /*denied=*/true));
+  ASSERT_EQ(nmis(), 0u);             // §4.4：被拒不改内存，也不比对数据
+
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  EXPECT_EQ(std::memcmp(out, init, 8), 0);
+}
+
+TEST_F(ScoreboardTest, InRangeNarrowAtomicMayBeDenied) {
+  // spec 对 atomic 的 a_size 没有下限；kMinAtomicSize 是**这个 slave 实现**的
+  // 能力边界，它用 denied 表达"我没处理"（§4.4）。这条链路完全合规，
+  // scoreboard **不得**因"in-range 却被拒"记失配。
+  //
+  // 少了这条例外，test_atomic.cc::SizeBelowMinIsDenied（一条**正向**用例）会被
+  // TearDown 判红，且失败信息指向 slave —— 而实际错的是参考模型。这与 spec
+  // 文档 §6.3 对 monitor 的要求是同一件事的另一半。
+  const uint8_t init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, init);
+
+  for (uint8_t size = 0; size < TlSlave::kMinAtomicSize; ++size) {
+    SCOPED_TRACE("size=" + std::to_string(size));
+    Txn a;
+    a.opcode  = OpA::ArithmeticData;
+    a.param   = static_cast<uint8_t>(AriOp::ADD);
+    a.address = 0x1000;              // **in range**
+    a.size    = size;
+    a.data    = 1;
+    const size_t ia = submit(a);
+    sb_->check(ack(ia, a, /*data=*/0, /*denied=*/true));
+  }
+  EXPECT_EQ(nmis(), 0u);
+
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  EXPECT_EQ(std::memcmp(out, init, 8), 0);
+
+  // 对照：in-range 的 **Get** 被拒仍必须记失配，这条例外不能扩大化
+  Txn g;
+  g.opcode  = OpA::Get;
+  g.address = 0x1000;
+  g.size    = 3;
+  const size_t ig = submit(g);
+  sb_->check(ack(ig, g, /*data=*/0, /*denied=*/true));
+  EXPECT_EQ(nmis(), 1u);
+}
+
+TEST_F(ScoreboardTest, HintIgnoresGarbageData) {
+  const uint8_t init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, init);
+
+  Txn t;
+  t.opcode  = OpA::Intent;
+  t.param   = static_cast<uint8_t>(HintOp::PrefetchRead);
+  t.address = 0x1000;
+  t.size    = 3;
+  const size_t i = submit(t);
+  // Table 28："d_data is ignored; can be any value"。喂垃圾也**不得**记失配。
+  sb_->check(ack(i, t, /*data=*/0xDEADBEEFCAFEBABEull));
+  EXPECT_EQ(nmis(), 0u);
+}
+
+TEST_F(ScoreboardTest, HintDoesNotWrite) {
+  const uint8_t init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  poke8(0x1000, init);
+
+  for (HintOp h : {HintOp::PrefetchRead, HintOp::PrefetchWrite}) {
+    SCOPED_TRACE("param=" + std::to_string(static_cast<int>(h)));
+    Txn t;
+    t.opcode  = OpA::Intent;
+    t.param   = static_cast<uint8_t>(h);
+    t.address = 0x1000;
+    t.size    = 3;
+    const size_t i = submit(t);
+    sb_->check(ack(i, t, /*data=*/0xDEADBEEFCAFEBABEull));
+  }
+  ASSERT_EQ(nmis(), 0u);
+
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  // §8："they never modify the value of data"
+  EXPECT_EQ(std::memcmp(out, init, 8), 0);
 }

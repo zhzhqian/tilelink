@@ -3,6 +3,9 @@
 #include <cassert>
 #include <cstdio>
 
+#include "atomic_model.h"
+#include "tl/slave.h"
+
 namespace tl {
 namespace {
 
@@ -44,9 +47,13 @@ void TlScoreboard::expect(size_t txn_index, const Txn& t) {
 std::string TlScoreboard::format_diff(const Txn& t, data_t exp, data_t act,
                                       mask_t am) const {
   char hdr[192];
+  // 标题按 opcode 派生：一条 atomic 的失配打成 "Get data mismatch" 会把人
+  // 引到完全错误的方向上。
+  const char* what = (t.opcode == OpA::Get) ? "Get" : "Atomic old-value";
   std::snprintf(hdr, sizeof hdr,
-                "Get data mismatch: addr=0x%llx size=%u (%lluB) "
+                "%s data mismatch: addr=0x%llx size=%u (%lluB) "
                 "active_mask=0x%02x\n",
+                what,
                 static_cast<unsigned long long>(t.address),
                 static_cast<unsigned>(t.size),
                 static_cast<unsigned long long>(1ull << t.size),
@@ -88,7 +95,21 @@ void TlScoreboard::check(const Rsp& r) {
   const bool     ranged = in_range(t.address, nbytes);
 
   if (r.denied) {
-    if (ranged) {
+    // in-range 却被拒通常是 slave 的 bug —— 但有一个合法例外：本 slave 对窄
+    // atomic 力不能及，用 denied 表达"我没处理"（§4.4："denied indicates
+    // whether an attempted access was processed by the recipient or not"）。
+    //
+    // spec 对 atomic 的 a_size 没有下限，kMinAtomicSize 是**实现**的能力边界，
+    // 不是协议约束。少了这个例外，SizeBelowMinIsDenied 这条**正向**用例会被
+    // TearDown 判红，而失败信息指向 slave —— 与 spec 文档 §6.3 要求 monitor
+    // 别报它，是同一件事的两半。
+    //
+    // 例外严格限定在 atomic：in-range 的 Get 被拒仍照报，
+    // InRangeNarrowAtomicMayBeDenied 末尾有对照断言钉着。
+    const bool narrow_atomic =
+        (t.opcode == OpA::ArithmeticData || t.opcode == OpA::LogicalData) &&
+        t.size < TlSlave::kMinAtomicSize;
+    if (ranged && !narrow_atomic) {
       mism_.push_back("txn " + std::to_string(r.txn_index) +
                       " was denied but addr=" + hex(t.address) +
                       " is within the slave range");
@@ -103,10 +124,54 @@ void TlScoreboard::check(const Rsp& r) {
     return;
   }
 
+  // Intent 必须在这里早退，赶在任何数据比对与内存写入之前。
+  //   * d_data 是 ignored（Table 28）。若让 HintAck 掉进下面比对 AccessAckData
+  //     数据的分支，slave 驱动的任意值都会变成**随机假失败** —— 而假失败比假绿
+  //     更难查，因为它看起来像 DUT 的锅。
+  //   * 内存逐字节不变（§8："they never modify the value of data"）。
+  if (t.opcode == OpA::Intent) return;
+
   // active_mask 有 assert 过的前提条件（size <= max_size、address 对齐）。放在
   // 上面两个提前返回之后再算，这样越界或被拒的事务不必先满足这些前提——它们的
   // 合法性本就属于 monitor 与 TlTb::push() 的职责。
   const mask_t am = active_mask(p_, t.address, t.size);
+
+  if (t.opcode == OpA::ArithmeticData || t.opcode == OpA::LogicalData) {
+    // byte lane 搬运（§4.5）。ALU 的契约是操作数右对齐到 lane 0，故先把 t.data
+    // 与参考内存都右移到 lane 0，算完再左移回去比对。
+    const uint32_t off   = static_cast<uint32_t>(t.address & (p_.w - 1));
+    const uint32_t bits  = 8u * (1u << t.size);
+    // bits == 64 时 (1 << 64) 是 UB。w=8 且 size=3 是最常用的一组参数，
+    // 这不是理论风险 —— atomic_model.cc 里有同一处特判。
+    const data_t   wmask = (bits >= 64) ? ~data_t{0} : ((data_t{1} << bits) - 1);
+
+    const data_t operand = (t.data >> (8 * off)) & wmask;
+    data_t old_aligned = 0;
+    for (uint32_t i = 0; i < (1u << t.size); ++i) {
+      old_aligned |=
+          static_cast<data_t>(mem_[t.address + i - base_]) << (8 * i);
+    }
+
+    // 响应携带的必须是**旧值**（§8.2.1），只比对 active lane（§4.5）。
+    const data_t exp = old_aligned << (8 * off);
+    data_t lane_bits = 0;
+    for (uint32_t i = 0; i < p_.w; ++i) {
+      if (am & (1u << i)) lane_bits |= static_cast<data_t>(0xFF) << (8 * i);
+    }
+    if ((r.data & lane_bits) != (exp & lane_bits)) {
+      mism_.push_back(format_diff(t, exp, r.data, am));
+    }
+
+    // 写回运算结果，**只改 active lane**。注意 atomic_apply 返回的是写回值，
+    // 不是上面那个 exp。
+    const data_t nv =
+        atomic_apply(t.opcode, t.param, t.size, old_aligned, operand);
+    for (uint32_t i = 0; i < (1u << t.size); ++i) {
+      mem_[t.address + i - base_] =
+          static_cast<uint8_t>((nv >> (8 * i)) & 0xFF);
+    }
+    return;
+  }
 
   if (t.opcode == OpA::Get) {
     data_t exp = 0, lane_bits = 0;
