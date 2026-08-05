@@ -1,6 +1,7 @@
 #include "stub_tb.h"
 
 #include <cstring>
+#include <iostream>
 
 namespace tl {
 
@@ -44,7 +45,7 @@ std::string StubTb::report() const {
     s += "  cycle " + std::to_string(v.cycle) + ": " + v.rule + "\n";
     if (!v.detail.empty()) s += "      " + v.detail + "\n";
   }
-  return s + mon_->waveform();
+  return s;
 }
 
 ChanA StubTb::legal_get(uint64_t addr, uint8_t size, uint32_t src) const {
@@ -89,8 +90,15 @@ ChanD StubTb::ack_for(const ChanA& a) const {
 }
 
 void StubTb::TearDown() {
-  if (expect_violations_ || !mon_) return;
+  if (!expect_violations_ && mon_) {
   EXPECT_TRUE(mon_->violations().empty()) << report();
+  }
+// 本用例只要失败过就补一份周期轨迹，且只补一次。理由同 TlTb::TearDown：
+  // 波形有 33 行，若让 report() 内嵌，一个串了两次 report() 的用例会打两份。
+  if (mon_ && ::testing::Test::HasFailure()) {
+    std::cout << "\n--- 最近 " << TlMonitor::kWaveDepth << " 个周期 ---\n"
+              << mon_->waveform();
+  }
 }
 
 // ---- RealMasterStubSlaveTb ----
@@ -116,13 +124,18 @@ void RealMasterStubSlaveTb::run(uint64_t cycles) {
   }
 }
 
-bool RealMasterStubSlaveTb::run_until_idle(uint64_t budget) {
+bool RealMasterStubSlaveTb::run_until_idle(uint64_t budget, bool expect_timeout) {
   for (uint64_t i = 0; i < budget; ++i) {
     run(1);
     if (m_->idle()) return true;
   }
-  ADD_FAILURE() << "master still busy after " << cycle_ << " cycles\n"
-                << report();
+  const std::string why = "master still busy after " + std::to_string(cycle_) +
+                          " cycles\n" + report();
+  if (expect_timeout) {
+    std::cout << "\n(预期内的超时)\n" << why;
+  } else {
+    ADD_FAILURE() << why;
+  }
   return false;
 }
 
@@ -136,15 +149,22 @@ std::string RealMasterStubSlaveTb::report() const {
     s += "  cycle " + std::to_string(v.cycle) + ": " + v.rule + "\n";
     if (!v.detail.empty()) s += "      " + v.detail + "\n";
   }
-  return s + mon_->waveform();
+  return s;
 }
 
 void RealMasterStubSlaveTb::TearDown() {
-  if (expect_violations_ || !mon_) return;
+  if (!expect_violations_ && mon_) {
   EXPECT_TRUE(mon_->violations().empty()) << report();
   // 与 TlTb::TearDown 对齐：只查"无违规"会让一个中途卡死的测试悄悄通过。
   EXPECT_TRUE(m_->idle()) << "测试结束时 master 仍有未完成事务\n" << report();
   EXPECT_FALSE(m_->A.valid) << "测试结束时 a_valid 仍悬着";
+  }
+// 本用例只要失败过就补一份周期轨迹，且只补一次。理由同 TlTb::TearDown：
+  // 波形有 33 行，若让 report() 内嵌，一个串了两次 report() 的用例会打两份。
+  if (mon_ && ::testing::Test::HasFailure()) {
+    std::cout << "\n--- 最近 " << TlMonitor::kWaveDepth << " 个周期 ---\n"
+              << mon_->waveform();
+  }
 }
 
 // ---- StubMasterRealSlaveTb ----
@@ -181,7 +201,7 @@ std::string StubMasterRealSlaveTb::report() const {
     s += "  cycle " + std::to_string(v.cycle) + ": " + v.rule + "\n";
     if (!v.detail.empty()) s += "      " + v.detail + "\n";
   }
-  return s + mon_->waveform();
+  return s;
 }
 
 ChanA StubMasterRealSlaveTb::legal_get(uint64_t addr, uint8_t size,
@@ -196,8 +216,15 @@ ChanA StubMasterRealSlaveTb::legal_get(uint64_t addr, uint8_t size,
 }
 
 void StubMasterRealSlaveTb::TearDown() {
-  if (expect_violations_ || !mon_) return;
+  if (!expect_violations_ && mon_) {
   EXPECT_TRUE(mon_->violations().empty()) << report();
+  }
+// 本用例只要失败过就补一份周期轨迹，且只补一次。理由同 TlTb::TearDown：
+  // 波形有 33 行，若让 report() 内嵌，一个串了两次 report() 的用例会打两份。
+  if (mon_ && ::testing::Test::HasFailure()) {
+    std::cout << "\n--- 最近 " << TlMonitor::kWaveDepth << " 个周期 ---\n"
+              << mon_->waveform();
+  }
 }
 
 }  // namespace tl

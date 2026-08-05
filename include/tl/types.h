@@ -33,6 +33,37 @@ struct LinkParams {
   }
 };
 
+struct Txn {
+  OpA      opcode  = OpA::Get;
+  uint32_t source  = 0;
+  uint64_t address = 0;
+  uint8_t  size    = 0;      // log2(bytes)，须 <= LinkParams::max_size()
+  mask_t   mask    = 0;      // 仅 PutPartialData 有意义；Get / PutFullData 时
+                             // 被忽略——master 自行按 size + address 计算（§4.5）
+  data_t   data    = 0;      // Get 时忽略
+  bool     corrupt = false;
+  /* TODO: move to another struct? */
+  uint64_t    a_cycle      = 0;  // A 握手成立的周期
+  uint64_t    d_cycle      = 0;  // D 握手成立的周期（线上事件，= a_cycle + N）
+  uint64_t    retire_cycle = 0;  // master 放入 done() 的周期（恒 = d_cycle + 1）
+};
+
+// 注意：a_cycle / d_cycle / retire_cycle 三个字段类型相同且相邻，编译器无法区分。
+// 请逐字段按名赋值，不要用位置聚合初始化——把 d_cycle 和 retire_cycle 写反不会
+// 产生任何编译期诊断，而三者语义完全不同（见各行注释）。
+struct Rsp {
+  uint32_t    source       = 0;
+  OpD         opcode       = OpD::AccessAck;
+  uint8_t     size         = 0;
+  data_t      data         = 0;
+  bool        denied       = false;
+  bool        corrupt      = false;
+  uint64_t    a_cycle      = 0;  // A 握手成立的周期
+  uint64_t    d_cycle      = 0;  // D 握手成立的周期（线上事件，= a_cycle + N）
+  uint64_t    retire_cycle = 0;  // master 放入 done() 的周期（恒 = d_cycle + 1）
+  std::size_t txn_index    = 0;  // 对应 push 的第几个事务
+};
+
 struct ChanA {
   OpA      opcode  = OpA::Get;
   uint8_t  param   = 0;      // TL-UL 恒 0（Table 16-18 "Reserved; must be 0"）
@@ -42,6 +73,26 @@ struct ChanA {
   mask_t   mask    = 0;
   data_t   data    = 0;      // Get 时 don't-care（Table 16）
   bool     corrupt = false;  // Get 时恒 0（Table 16）
+  Txn to_txn() {
+    Txn pkt;
+    pkt.address = address;
+    pkt.source = source;
+    pkt.data = data;
+    pkt.mask = mask;
+    pkt.opcode = opcode;
+    pkt.size = size;
+    pkt.corrupt = corrupt;
+    return pkt;
+  }
+  void from_txn(Txn &tx) {
+    address = tx.address;
+    source = tx.source;
+    data = tx.data;
+    mask = tx.mask;
+    opcode = tx.opcode;
+    size = tx.size;
+    corrupt = tx.corrupt;
+  }
 };
 
 struct ChanD {
@@ -53,6 +104,24 @@ struct ChanD {
   bool     denied  = false;
   data_t   data    = 0;      // AccessAck 时 don't-care
   bool     corrupt = false;  // AccessAck 时恒 0，即使 denied（Table 19）
+  void from_rsp(Rsp &rsp) {
+    opcode = rsp.opcode;
+    size = rsp.size;
+    source = rsp.source;
+    denied = rsp.denied;
+    data   = rsp.data;
+    corrupt = rsp.corrupt;
+  }
+  Rsp to_rsp() {
+    Rsp rsp;
+    rsp.opcode = opcode;
+    rsp.size = size;
+    rsp.source = source;
+    rsp.denied = denied;
+    rsp.data   = data;
+    rsp.corrupt = corrupt;
+    return rsp;
+  }
 };
 
 // active byte lanes（§4.5）。
@@ -83,31 +152,5 @@ inline mask_t active_mask(const LinkParams& p, uint64_t address, uint8_t size) {
   const uint32_t off   = static_cast<uint32_t>(address & (p.w - 1));
   return static_cast<mask_t>(((1u << bytes) - 1u) << off);
 }
-
-struct Txn {
-  OpA      opcode  = OpA::Get;
-  uint64_t address = 0;
-  uint8_t  size    = 0;      // log2(bytes)，须 <= LinkParams::max_size()
-  mask_t   mask    = 0;      // 仅 PutPartialData 有意义；Get / PutFullData 时
-                             // 被忽略——master 自行按 size + address 计算（§4.5）
-  data_t   data    = 0;      // Get 时忽略
-  bool     corrupt = false;
-};
-
-// 注意：a_cycle / d_cycle / retire_cycle 三个字段类型相同且相邻，编译器无法区分。
-// 请逐字段按名赋值，不要用位置聚合初始化——把 d_cycle 和 retire_cycle 写反不会
-// 产生任何编译期诊断，而三者语义完全不同（见各行注释）。
-struct Rsp {
-  uint32_t    source       = 0;
-  OpD         opcode       = OpD::AccessAck;
-  uint8_t     size         = 0;
-  data_t      data         = 0;
-  bool        denied       = false;
-  bool        corrupt      = false;
-  uint64_t    a_cycle      = 0;  // A 握手成立的周期
-  uint64_t    d_cycle      = 0;  // D 握手成立的周期（线上事件，= a_cycle + N）
-  uint64_t    retire_cycle = 0;  // master 放入 done() 的周期（恒 = d_cycle + 1）
-  std::size_t txn_index    = 0;  // 对应 push 的第几个事务
-};
 
 }  // namespace tl

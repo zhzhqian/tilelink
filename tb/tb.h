@@ -28,10 +28,16 @@ class TlTb : public ::testing::Test {
   // 然后把新完成的响应喂给 scoreboard。
   void run(uint64_t cycles);
 
-  // 推进直到 master 空闲。超预算返回 false 并 ADD_FAILURE，把死锁/活锁变成一次
-  // 明确失败而非让进程挂死（§4.3 禁止 TileLink 内部超时，但 testbench 必须有）。
-  // 返回 bool 而非内部断言，以便负向用例故意期待 false。
-  bool run_until_idle(uint64_t budget);
+  // 推进直到 master 空闲。超预算返回 false。
+  //
+  // expect_timeout=true 时**不**记 ADD_FAILURE，只打印诊断——供故意验证
+  // "在这种条件下不可能完成" 的负向用例使用。
+  //
+  // 默认 false 是因为绝大多数调用点写的是 ASSERT_TRUE(run_until_idle(...))，
+  // 超时就是真失败，内部的 ADD_FAILURE 负责把死锁报告（在途事务、两侧
+  // valid/ready）带出来。但两者不能兼得：不加这个开关的话，一条
+  // EXPECT_FALSE(run_until_idle(...)) 的负向用例会因内部断言而永远失败。
+  bool run_until_idle(uint64_t budget, bool expect_timeout = false);
 
   uint64_t cycle() const { return cycle_; }
 
@@ -51,6 +57,12 @@ class TlTb : public ::testing::Test {
 
   // 同步预置 slave 与 scoreboard 的内存。
   void poke(uint64_t addr, const uint8_t* src, size_t n);
+
+  // 最近 kWaveDepth 个周期的信号轨迹。
+  //
+  // 一般不需要手动调用：TearDown 会在本用例失败时自动补一份。仅当你想把轨迹
+  // 附在某条**特定**断言旁边（而不是等到用例结束）时才用它。
+  std::string waveform() const;
 
   std::string deadlock_report() const;
   std::string violations_report() const;

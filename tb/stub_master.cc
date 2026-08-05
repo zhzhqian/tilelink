@@ -13,11 +13,20 @@ void TlStubMaster::set_d_ready_pattern(ReadyPattern p) { d_gen_.reset(p); }
 
 void TlStubMaster::tick() {
   // ---- 先检测上周期的握手 ----
-  // 此刻 A.valid / D.ready 还是自己上周期驱动的值，*A.ready / *D.valid 还是
-  // slave 上周期算出的值（slave 在我们之后 tick，本周期尚未运行）。
-  // 两两相与，得到的正是上周期的握手结果——这就是寄存侧的语义。
-  a_fired_ = A.valid && *A.ready;
-  if (D.ready && *D.valid) captured_.push_back(*D.sig);
+  // 我们处于寄存侧、先 tick：此刻 slave 本周期还没跑，端口上留的都是上周期的值。
+  // 两条通道都必须走 port.h 的锁存式握手，不能手写 `valid && ready`——那只是
+  // "自己知道"，对侧收不到通知。
+  //
+  // A 侧本方是发送侧：slave 在它的 tick 里调 A.fire() 落锁，我们下一拍轮询
+  // has_fired() 并 clear_fire() 退休该 beat。clear_fire() 顺带撤下的 A.valid
+  // 会在下面被 next_valid_ 立刻重新驱动，手工注入的 present 语义不受影响。
+  a_fired_ = A.has_fired();
+  if (a_fired_) A.clear_fire();
+
+  // D 侧本方是接收侧：fire() 除了返回 *valid && ready，还把对侧 OutPort 的
+  // fired 置位。真 slave 正是靠轮询 has_fired() 才知道 beat 已被接受、可以
+  // clear_fire() 退休它；漏掉这一步它会永远重复 present 同一个 beat。
+  if (D.fire()) captured_.push_back(*D.sig);
 
   // ---- 再驱动本周期的输出 ----
   A.sig   = next_sig_;

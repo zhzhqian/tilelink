@@ -265,30 +265,41 @@ std::string TlMonitor::waveform() const {
   static const char* kOpD[8] = {"Ack", "AckDat", "?2", "?3",
                                 "?4",  "?5",     "?6", "?7"};
   // 两个分支的字段宽度必须逐列一致，否则 valid/invalid 两种行的分隔符对不齐，
-  // 而这份转储的唯一用途就是被人眼扫读。a_data 是必须有的一列：诊断
-  // PutFullData / PutPartialData 的数据失配时，master 实际驱动了什么值是最关键的
-  // 信息，而它无法从别处反推出来。
+  // 而这份转储的唯一用途就是被人眼扫读。
+  //
+  // 取舍标准是"无法从别处反推的信息必须占一列"，据此有两列是必须的：
+  //   * a_data —— 诊断 PutFullData / PutPartialData 的数据失配时，master 实际
+  //     驱动了什么值是最关键的信息。
+  //   * a_src  —— 四条规则以 source 为核心判定依据（A_SOURCE、A_SOURCE_UNIQUE、
+  //     D_SOURCE_ECHO、NO_PROGRESS），而 source 的分配策略本身就是被测行为，
+  //     无法由 a_addr 反推。少了这一列，D_SOURCE_ECHO 的转储完全无法判读：
+  //     violation 的 detail 只给出 d_source，而"这个 id 到底有没有在 A 侧被登记
+  //     过"恰恰只能在波形里看。它排在 a_op 之后、与 d_src 同序，便于左右对照。
+  //
+  // a_param / d_sink 则刻意省略：前者恒 0、后者 TL-UL don't-care，各有专门的规则
+  // 常量在检查，占一列只会挤掉真正有自由度的字段。
   std::string s =
-      "cycle  a_val a_rdy a_op     a_addr     a_size a_mask a_data             | "
+      "cycle  a_val a_rdy a_op     a_src a_addr     a_size a_mask a_data             | "
       "d_val d_rdy d_op    d_src d_size d_den d_cor d_data\n";
   for (size_t k = 0; k < wave_.size(); ++k) {
     const Beat& b = wave_[(wave_head_ + k) % wave_.size()];
     char line[256];
     if (b.a_valid) {
       std::snprintf(line, sizeof line,
-                    "%6llu   %d     %d   %-8s 0x%08llx %-6u 0x%02x   0x%016llx | ",
+                    "%6llu   %d     %d   %-8s %-5u 0x%08llx %-6u 0x%02x   0x%016llx | ",
                     static_cast<unsigned long long>(b.cycle), b.a_valid ? 1 : 0,
                     b.a_ready ? 1 : 0,
                     kOpA[static_cast<uint8_t>(b.a.opcode) & 7],
+                    static_cast<unsigned>(b.a.source),
                     static_cast<unsigned long long>(b.a.address),
                     static_cast<unsigned>(b.a.size),
                     static_cast<unsigned>(b.a.mask),
                     static_cast<unsigned long long>(b.a.data));
     } else {
       std::snprintf(line, sizeof line,
-                    "%6llu   0     %d   %-8s %-10s %-6s %-6s %-18s | ",
+                    "%6llu   0     %d   %-8s %-5s %-10s %-6s %-6s %-18s | ",
                     static_cast<unsigned long long>(b.cycle),
-                    b.a_ready ? 1 : 0, "-", "-", "-", "-", "-");
+                    b.a_ready ? 1 : 0, "-", "-", "-", "-", "-", "-");
     }
     s += line;
     if (b.d_valid) {

@@ -71,8 +71,13 @@ TEST_F(TbSelfTest, WaveformColumnsAlignAcrossValidAndInvalidRows) {
   run(1);  // 一行两侧皆 invalid
 
   master_->A.sig.opcode  = OpA::PutPartialData;
-  master_->A.sig.address = 0x1234abcd;
+  // 用范围内地址：本用例只关心波形的列对齐，不该顺带把流量灌给 slave。
+  // 越界地址的 denied 义务由 test_ops.cc 的 DeniedPutOutOfRange* 专门覆盖。
+  master_->A.sig.address = kBase + 0x0ab8;   // 在 [kBase, kBase+kBytes) 内，8 字节对齐
   master_->A.sig.size    = 3;
+  // 刻意与下面的 d_source 取不同的值：两列同值时，"a_src 落在分隔符左侧" 这条
+  // 断言会因为匹配到 d_src 而空绿。
+  master_->A.sig.source  = 5;
   master_->A.sig.mask    = 0xA5;
   master_->A.sig.data    = 0xdeadbeefcafef00dull;
   master_->A.valid  = true;
@@ -111,6 +116,20 @@ TEST_F(TbSelfTest, WaveformColumnsAlignAcrossValidAndInvalidRows) {
   // 驱动了什么值是最关键的信息，且无法从别处反推。
   EXPECT_NE(lines[0].find("a_data"), std::string::npos) << lines[0];
   EXPECT_NE(w.find("0xdeadbeefcafef00d"), std::string::npos) << w;
+
+  // a_src 同理：A_SOURCE / A_SOURCE_UNIQUE / D_SOURCE_ECHO / NO_PROGRESS 四条规则
+  // 都以 source 为判定核心，而分配策略本身是被测行为，无法由 a_addr 反推。少了这
+  // 一列，D_SOURCE_ECHO 的转储无从判读——violation 只给出 d_source，"该 id 有没有
+  // 在 A 侧被登记过" 只能在波形里看。断言它落在分隔符**左侧**，否则一份把 a_src
+  // 误接到 D 段的格式串仍会让上面的表头检查通过。
+  size_t vrow = 0;
+  for (size_t i = 1; i < lines.size(); ++i) {
+    if (lines[i].find("PutPart") != std::string::npos) { vrow = i; break; }
+  }
+  ASSERT_NE(vrow, 0u) << "找不到 A 侧 valid 的那一行:\n" << w;
+  EXPECT_NE(lines[0].find("a_src"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[vrow].substr(0, bar).find(" 5 "), std::string::npos)
+      << "a_src=5 未出现在分隔符左侧:\n" << w;
 
   // TearDown 会断言无违规/无残留，但这里手工拨过信号，需要放行
   expect_violations_ = true;

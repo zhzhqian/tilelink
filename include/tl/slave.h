@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <queue>
 
 #include "tl/port.h"
 #include "tl/types.h"
@@ -46,6 +47,11 @@ namespace tl {
 //
 // 6. 响应必须在操作效果完成后才发出（§6.5："slaves only send a response
 //    message once the effect of the operation is completed"）。
+
+struct ReqList {
+  uint64_t timeout;
+  Txn req;
+};
 class TlSlave {
  public:
   // [base, base + bytes) 之外的地址一律 denied。base 与 bytes 须按 p.w 对齐。
@@ -60,6 +66,9 @@ class TlSlave {
   void peek(uint64_t addr, uint8_t* dst, size_t n) const;
 
   void tick();
+  void handle_simple(Txn &req, Rsp &rsp);
+  void read(uint64_t addr, uint64_t &data, uint8_t mask);
+  void write(uint64_t addr, uint64_t data, uint8_t mask);
 
  private:
   LinkParams p_;
@@ -69,6 +78,8 @@ class TlSlave {
   uint32_t   depth_;
   uint64_t   cycle_ = 0;
   std::vector<uint8_t> mem_;
+  std::queue<ReqList> a_req_q;
+  
 
   // TODO(impl): 以下状态需要实现者补齐——
   //   * 在途队列（FIFO）：{ChanD 预构造响应, ready_cycle}

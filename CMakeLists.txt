@@ -27,6 +27,32 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
 endif()
 
+# ---- assert 必须始终有效 ----
+#
+# 本项目的验证策略高度依赖 assert()：active_mask 的四条前提、端口未 bind 的
+# 检查、monitor 的周期单调性、slave 与 scoreboard 的范围检查——它们的作用是把
+# **静默假绿**变成**响亮崩溃**，不是可有可无的调试辅助。
+#
+# NDEBUG 会把它们全部编译掉，后果不止是"少了些检查"：
+#   * assert 内部的表达式不再参与编译，藏在里面的编译错误会静默消失
+#     （实际发生过：slave.cc 的一条范围 assert 引用了不存在的变量，
+#      RelWithDebInfo 下毫无提示，切回 Debug 才暴露）
+#   * 4 个死亡测试（#ifndef NDEBUG 保护）整体消失，测试数从 210 掉到 206
+#
+# 因此无论 CMAKE_BUILD_TYPE 是什么，都把 -DNDEBUG 去掉。要跑真正的 Release
+# （关掉 assert 换性能）时显式加 -DTL_ALLOW_NDEBUG=ON。
+option(TL_ALLOW_NDEBUG "允许 NDEBUG 生效（会关掉全部 assert 与死亡测试）" OFF)
+if(NOT TL_ALLOW_NDEBUG)
+  foreach(_cfg RELEASE RELWITHDEBINFO MINSIZEREL)
+    string(REPLACE "-DNDEBUG" "" CMAKE_CXX_FLAGS_${_cfg} "${CMAKE_CXX_FLAGS_${_cfg}}")
+  endforeach()
+  if(CMAKE_BUILD_TYPE AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    message(STATUS
+      "TileLink: CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}，已移除 -DNDEBUG 以保留 assert。"
+      " 如需关闭请配置 -DTL_ALLOW_NDEBUG=ON")
+  endif()
+endif()
+
 # 端口层持有互指的裸指针（InPort/OutPort），ASan/UBSan 值得随手可开。
 option(TL_SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 if(TL_SANITIZE)

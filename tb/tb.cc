@@ -1,5 +1,7 @@
 #include "tb.h"
 
+#include <iostream>
+
 namespace tl {
 
 void TlTb::build(const LinkParams& p, uint32_t latency_n, uint32_t depth,
@@ -34,12 +36,16 @@ void TlTb::run(uint64_t cycles) {
   }
 }
 
-bool TlTb::run_until_idle(uint64_t budget) {
+bool TlTb::run_until_idle(uint64_t budget, bool expect_timeout) {
   for (uint64_t i = 0; i < budget; ++i) {
     run(1);
     if (master_->idle()) return true;
   }
-  ADD_FAILURE() << deadlock_report();
+  if (expect_timeout) {
+    std::cout << "\n(预期内的超时)\n" << deadlock_report();
+  } else {
+    ADD_FAILURE() << deadlock_report();
+  }
   return false;
 }
 
@@ -112,6 +118,8 @@ void TlTb::poke(uint64_t addr, const uint8_t* src, size_t n) {
   sb_->poke(addr, src, n);
 }
 
+std::string TlTb::waveform() const { return mon_->waveform(); }
+
 std::string TlTb::deadlock_report() const {
   std::string s = "DEADLOCK/LIVELOCK: master still busy after " +
                   std::to_string(cycle_) + " cycles\n";
@@ -127,7 +135,6 @@ std::string TlTb::deadlock_report() const {
        " ready=" + std::to_string(slave_->A.ready ? 1 : 0) + "\n";
   s += "  D: valid=" + std::to_string(slave_->D.valid ? 1 : 0) +
        " ready=" + std::to_string(master_->D.ready ? 1 : 0) + "\n";
-  s += mon_->waveform();
   return s;
 }
 
@@ -138,7 +145,6 @@ std::string TlTb::violations_report() const {
     s += "  cycle " + std::to_string(v.cycle) + ": " + v.rule + "\n";
     if (!v.detail.empty()) s += "      " + v.detail + "\n";
   }
-  s += mon_->waveform();
   return s;
 }
 
@@ -146,25 +152,32 @@ std::string TlTb::mismatches_report() const {
   std::string s = "DATA MISMATCHES (" +
                   std::to_string(sb_->mismatches().size()) + "):\n";
   for (const std::string& m : sb_->mismatches()) s += "  " + m + "\n";
-  // 数据失配同样需要周期轨迹——它恰恰是最需要的那一类：要判断读到的值为何不对，
-  // 得看到之前哪几拍写了什么。另两个报告都附了波形，这里漏掉是不一致。
-  s += mon_->waveform();
   return s;
 }
 
 void TlTb::TearDown() {
-  if (expect_violations_ || !master_) return;
+  if (master_ && !expect_violations_) {
+    EXPECT_TRUE(mon_->violations().empty()) << violations_report();
+    EXPECT_TRUE(sb_->mismatches().empty()) << mismatches_report();
+    EXPECT_EQ(sb_->pending(), 0u)
+        << "registered " << next_idx_ << " transactions but "
+        << sb_->pending() << " never completed";
+    EXPECT_TRUE(master_->idle()) << "test ended with master not idle\n"
+                                << deadlock_report();
+    EXPECT_FALSE(master_->A.valid) << "test ended with a_valid still high";
+    EXPECT_FALSE(slave_->D.valid) << "test ended with d_valid still high";
+  }
 
-  EXPECT_TRUE(mon_->violations().empty()) << violations_report();
-  EXPECT_TRUE(sb_->mismatches().empty()) << mismatches_report();
-  EXPECT_EQ(sb_->pending(), 0u)
-      << "registered " << next_idx_ << " transactions but "
-      << sb_->pending() << " never completed\n"
-      << mon_->waveform();
-  EXPECT_TRUE(master_->idle()) << "test ended with master not idle\n"
-                              << deadlock_report();
-  EXPECT_FALSE(master_->A.valid) << "test ended with a_valid still high";
-  EXPECT_FALSE(slave_->D.valid) << "test ended with d_valid still high";
+  // 本用例只要失败过——无论失败在用例体的裸断言、还是上面任何一条——都补一份
+  // 周期轨迹。这样测试代码里一个 `<< waveform()` 都不用写。
+  //
+  // 只在这里打、且只打一次，是刻意的：波形有 33 行，若让每个 report() 都内嵌，
+  // 一个触发了三条断言的用例会刷出上百行，真正有用的那几行反而被埋掉。
+  // 三个 report_() 因此都不再内嵌波形。
+  if (mon_ && ::testing::Test::HasFailure()) {
+    std::cout << "\n--- 最近 " << TlMonitor::kWaveDepth << " 个周期 ---\n"
+              << mon_->waveform();
+  }
 }
 
 }  // namespace tl

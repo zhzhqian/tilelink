@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <vector>
+#include <queue>
+#include <cstdlib>
+#include <cstring>
 
 #include "tl/port.h"
 #include "tl/types.h"
@@ -47,6 +50,7 @@ namespace tl {
 //      d_cycle      = D 握手成立的周期（线上事件，= a_cycle + slave 延迟 N）
 //      retire_cycle = 本条被放入 done() 的周期（= d_cycle + 1，恒差 1 拍，
 //                     来自 D 寄存输入，与 N 无关）
+
 class TlMaster {
  public:
   // d_buf_depth：D 输入缓冲深度，至少 1。
@@ -54,6 +58,10 @@ class TlMaster {
 
   OutPort<ChanA> A;
   InPort<ChanD>  D;
+  // max support 64 source
+  uint64_t free_source_bit;
+  std::size_t  abs_idx_map[64];
+  std::size_t req_cnter;
 
   // 排入待发队列。txn_index 按 push 顺序从 0 递增。
   void push(const Txn& t);
@@ -70,9 +78,35 @@ class TlMaster {
   LinkParams p_;
   uint32_t   d_buf_depth_;
   uint64_t   cycle_ = 0;
+  Rsp done_rsp;
+  bool fly_rsp;
   std::vector<Rsp> done_;
+  std::queue<Txn> a_req_fly;
+  std::queue<Txn> d_req_fly;
 
-  // TODO(impl): 以下状态需要实现者补齐——
+uint8_t make_bit_mask(uint64_t addr, uint32_t size, uint32_t width) {
+  uint8_t mask =0;
+  uint64_t beat_off = addr & (width - 1);
+  for(uint32_t s = 0; s < size; s++) {
+    mask |= 1UL << (s + beat_off);
+  }
+  return mask;
+}
+void free_source(uint32_t id, std::size_t &abs_idx) {
+  abs_idx = abs_idx_map[id];
+  free_source_bit |= 1 << id;
+}
+uint32_t alloc_source() {
+
+  if(free_source_bit == 0)
+    return UINT32_MAX;
+  auto id = ffsll(free_source_bit) - 1;
+  free_source_bit &= ~(1UL << id);
+  abs_idx_map[id] = req_cnter++;
+  return (uint32_t)id;
+}
+
+// TODO(impl): 以下状态需要实现者补齐——
   //   * 待发队列：std::deque<std::pair<size_t /*txn_index*/, Txn>>
   //   * 在途表：source -> {txn_index, opcode, size, a_cycle}
   //   * source 空闲池：含"响应周期不可复用、下周期归还"的延迟归还机制

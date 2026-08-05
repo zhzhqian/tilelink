@@ -262,7 +262,17 @@ class StubMasterTest : public ::testing::Test {
     return s;
   }
 
-  void tick() { m_->tick(); }
+  // a_in_ / d_out_ 扮演的是 slave，必须像真 slave 那样履行 port.h 的锁存式握手
+  // 义务，否则 stub master 的 has_fired() 永远读不到东西：
+  //   - 顺序上 slave 在 master 之后 tick（组合侧）
+  //   - A 上它是接收侧，要 fire() 落锁
+  //   - D 上它是发送侧，要轮询 has_fired() 并 clear_fire() 退休 beat
+  // 只设 ready / valid 而不调这几个方法，是"半个对端"，会把协议卡死。
+  void tick() {
+    m_->tick();
+    a_in_.fire();
+    if (d_out_.has_fired()) d_out_.clear_fire();
+  }
 };
 
 TEST_F(StubMasterTest, DriveATakesEffectOnTheNextTick) {
@@ -422,9 +432,16 @@ TEST_F(StubTbSelfTest, CycleCounterAdvances) {
   EXPECT_EQ(cycle(), 7u);
 }
 
-TEST_F(StubTbSelfTest, ReportIncludesWaveform) {
+TEST_F(StubTbSelfTest, ReportListsViolationsAndWaveformIsAvailableSeparately) {
+  // report() 只列违规清单，**不再**内嵌波形：波形改由 TearDown 在用例失败时
+  // 统一补一份。否则一个串了两次 report() 的用例会打出两份 33 行的表。
   build();
   run(3);
-  EXPECT_NE(report().find("cycle"), std::string::npos);
-  EXPECT_NE(report().find("a_data"), std::string::npos);
+  EXPECT_NE(report().find("VIOLATIONS"), std::string::npos) << report();
+  EXPECT_EQ(report().find("a_val a_rdy"), std::string::npos)
+      << "report() 不该再内嵌波形\n" << report();
+
+  // 波形本身仍可单独取用
+  EXPECT_NE(mon_->waveform().find("cycle"), std::string::npos);
+  EXPECT_NE(mon_->waveform().find("a_data"), std::string::npos);
 }

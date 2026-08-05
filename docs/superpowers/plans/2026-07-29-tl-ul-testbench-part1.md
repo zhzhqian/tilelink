@@ -5614,3 +5614,81 @@ TEST_F(OpsTest, SourceReuseAfterCompletion) {
 }
 ```
 
+---
+
+## 附录 E：交付后的修正（波形转储、run_until_idle、NDEBUG、端口接口）
+
+计划 1/2 交付之后，在实际调试中又发现并修正了下列问题。**以仓库中的文件为准。**
+
+### 1. 波形改为「失败时统一补一份」
+
+原先 `deadlock_report()` / `violations_report()` / `mismatches_report()`（以及三个
+stub fixture 的 `report()`）各自内嵌波形，导致两个相反的毛病同时存在：
+
+- 用例体里的**裸断言**（如 `EXPECT_EQ(std::memcmp(...), 0)`）没有 `<<`，**一份都没有**
+- 串了两次 `report()` 的用例会打出**两份** 33 行的表，真正有用的几行被埋掉
+
+改法：所有 report 不再内嵌波形，改由各 fixture 的 `TearDown()` 统一判断——
+
+```cpp
+if (mon_ && ::testing::Test::HasFailure()) {
+  std::cout << "\n--- 最近 " << TlMonitor::kWaveDepth << " 个周期 ---\n"
+            << mon_->waveform();
+}
+```
+
+这样测试代码一行不用改，每个失败用例恰好一份。另加 `TlTb::waveform()` 转发，
+供想把轨迹钉在**某条特定断言**旁边时使用。
+
+### 2. `run_until_idle` 的自相矛盾
+
+计划原文写「返回 `bool` 而非内部断言，以便负向用例故意期待 `false`」，实现却在
+超预算时记了 `ADD_FAILURE()`。于是 `MasterDStallTest.NeverReadyIsDetectedAsForward
+ProgressViolation` 这条负向用例**永远不可能通过**——它自己的两条断言都过，失败全部
+来自 `run_until_idle` 内部那条断言。
+
+改法：加显式开关，两处（`TlTb` 与 `RealMasterStubSlaveTb`）都改。
+
+```cpp
+bool run_until_idle(uint64_t budget, bool expect_timeout = false);
+```
+
+默认仍 `false`：绝大多数调用点是 `ASSERT_TRUE(run_until_idle(...))`，超时就是真死锁，
+内部断言负责带出死锁报告。两者不能兼得，所以做成显式参数而非猜测。
+
+### 3. `NDEBUG` 必须始终关闭
+
+发现构建被外部改成 `RelWithDebInfo`（多半是 VS Code 的 CMake Tools 扩展），
+带来 `-DNDEBUG`。后果远不止「少了些检查」：
+
+- 本项目把 `assert()` 当作把**静默假绿**变成**响亮崩溃**的主要手段：`active_mask`
+  的四条前提、端口未 bind、monitor 周期单调性、slave/scoreboard 范围检查，全部失效
+- **assert 内部的表达式不再参与编译，藏在里面的编译错误会静默消失**。实际发生过：
+  `src/slave.cc` 的一条范围 assert 引用了不存在的 `req_bytes`，`RelWithDebInfo` 下
+  毫无提示；而正是这条缺席的范围检查，让一次越界写变成了段错误而非清晰诊断
+- 4 个死亡测试（`#ifndef NDEBUG` 保护）整体消失，测试数从 210 静默掉到 206
+
+`CMakeLists.txt` 现在无论构建类型如何都剥掉 `-DNDEBUG`，需要真 Release 时显式
+配置 `-DTL_ALLOW_NDEBUG=ON`。
+
+### 4. 端口握手接口被重新设计（开发者改动）
+
+`include/tl/port.h` 由**组合判定**改为**接收侧落锁、发送侧轮询并清除**：
+
+| 旧 | 新 |
+|---|---|
+| `OutPort::fire()` / `InPort::fire()` 各自算 `valid && ready` | `InPort::fire()` 算出结果后把对侧的 `OutPort::fired` 置位 |
+| — | `OutPort::has_fired()` 轮询，`clear_fire()` 退休（同时清 `fired` 与 `valid`） |
+| — | `bind()` 多接一根 `in.fired = &out.fired` |
+
+关键语义差别是 `fired` **锁存**，不是 `valid && ready` 的组合函数——它保持到
+`clear_fire()`，即便 valid/ready 早已落下。这是为单相 tick 服务的：slave 处于组合侧
+当拍即可 `fire()`，master 处于寄存侧下一拍才查 `has_fired()`。
+
+`test/test_port.cc` 已按新语义重写（7 个用例），新增 `FiredIsLatchedUntilCleared`、
+`ClearFireRetiresTheBeat`、`ConsecutiveHandshakesEachNeedAClear` 三条钉住锁存行为。
+`OutPort::fire()` 不复存在，`PortDeathTest` 相应只保留 `InPort` 一侧。
+
+**注意**：`tb/stub_master.cc` 仍用 `A.valid && *A.ready` 自行判定，未迁到新接口。
+目前无人读它的 `fired`，故不影响行为，但它已不再示范新的握手契约。
+

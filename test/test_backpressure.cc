@@ -163,7 +163,8 @@ TEST_F(MasterDStallTest, NeverReadyIsDetectedAsForwardProgressViolation) {
   t.size    = 3;
   m_->push(t);
 
-  EXPECT_FALSE(run_until_idle(200)) << "a_ready 恒低，不可能完成";
+  EXPECT_FALSE(run_until_idle(200, /*expect_timeout=*/true))
+      << "a_ready 恒低，不可能完成";
   EXPECT_TRUE(has_rule(rule::kAStall)) << report();
 }
 
