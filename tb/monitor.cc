@@ -69,10 +69,15 @@ void TlMonitor::check_a(uint64_t cycle, const ChanA& s) {
                            dec(static_cast<uint8_t>(p_.level))));
   }
 
-  // param_max == 0 的消息（Get / Put*）报 A_PARAM，与重构前完全一致；
-  // Atomic / Intent 的越界 param 目前也复用该常量。
+  // 两条规则而非一条：param_max == 0 的消息（Get / Put*）其 a_param 是**保留位**
+  // （Table 16-18 "Reserved; must be 0"）；param_max > 0 的消息（Atomic / Intent）
+  // 其 a_param 是**有效编码**，越界属于取值超出该命名空间（Table 23/25/27）。
+  // Table 出处与语义都不同，合成一条会让既有的 A_PARAM 断言与新增的 UH 断言
+  // 互相无法区分。
+  //
+  // 判据是 `>`（不是 `>=`）：param_max 是**含**上限。
   if (s.param > info.param_max) {
-    fail(cycle, rule::kAParam,
+    fail(cycle, info.param_max == 0 ? rule::kAParam : rule::kAParamRange,
          "a_param=" + dec(s.param) + " max=" + dec(info.param_max) +
              " for a_opcode=" + dec(op));
   }

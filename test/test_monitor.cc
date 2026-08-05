@@ -666,3 +666,65 @@ TEST_F(MonitorTest, WaveformUsesOpInfoNames) {
   EXPECT_EQ(w.find("?3"), std::string::npos) << w;
   EXPECT_EQ(w.find("?5"), std::string::npos) << w;
 }
+
+// ---- TL-UH：param 范围 ----
+
+TEST_F(MonitorTest, AtomicAndIntentParamRangeIsDistinctFromReservedParam) {
+  p_.level = Level::UH;          // 否则 opcode 2/3/5 先被 A_OPCODE 拦下
+  rebuild(WatchdogLimits{});
+
+  // param_max > 0 的消息：越界报 A_PARAM_RANGE。
+  // 每条用不同 source，避免 A_SOURCE_UNIQUE 混进来（这些请求都没有响应）。
+  ChanA a = legal_get(0x1000, 2, /*src=*/0);
+  a.opcode = OpA::ArithmeticData;
+  a.param  = 5;                  // Table 23 只到 4
+  fire_a(a);
+  ASSERT_EQ(nviol(), 1u);
+  EXPECT_STREQ(last().rule, rule::kAParamRange);
+
+  ChanA l = legal_get(0x1000, 2, /*src=*/1);
+  l.opcode = OpA::LogicalData;
+  l.param  = 4;                  // Table 25 只到 3
+  fire_a(l);
+  ASSERT_EQ(nviol(), 2u);
+  EXPECT_STREQ(last().rule, rule::kAParamRange);
+
+  ChanA h = legal_get(0x1000, 2, /*src=*/2);
+  h.opcode = OpA::Intent;
+  h.param  = 2;                  // Table 27 只到 1
+  fire_a(h);
+  ASSERT_EQ(nviol(), 3u);
+  EXPECT_STREQ(last().rule, rule::kAParamRange);
+
+  // param_max == 0 的消息：仍报 A_PARAM（保留位），**不是** A_PARAM_RANGE。
+  // 这一半是本条最重要的部分——它钉住"语义收窄"没有波及既有断言。
+  ChanA g = legal_get(0x1000, 2, /*src=*/3);
+  g.param = 1;
+  fire_a(g);
+  ASSERT_EQ(nviol(), 4u);
+  EXPECT_STREQ(last().rule, rule::kAParam);
+}
+
+TEST_F(MonitorTest, LegalUhParamsAtUpperBoundProduceNoViolation) {
+  // 边界值必须合法（**含**上限）：Table 23 的 4、Table 25 的 3、Table 27 的 1。
+  // 少了这条，把判据写成 `param >= param_max` 的差一错误不会被发现。
+  p_.level = Level::UH;
+  rebuild(WatchdogLimits{});
+
+  ChanA a = legal_get(0x1000, 2, /*src=*/0);
+  a.opcode = OpA::ArithmeticData;
+  a.param  = 4;
+  fire_a(a);
+
+  ChanA l = legal_get(0x1000, 2, /*src=*/1);
+  l.opcode = OpA::LogicalData;
+  l.param  = 3;
+  fire_a(l);
+
+  ChanA h = legal_get(0x1000, 2, /*src=*/2);
+  h.opcode = OpA::Intent;
+  h.param  = 1;
+  fire_a(h);
+
+  EXPECT_EQ(nviol(), 0u);
+}

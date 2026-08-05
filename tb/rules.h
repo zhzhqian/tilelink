@@ -77,5 +77,8 @@ inline constexpr const char* kACorruptIntent =
 inline constexpr const char* kDCorruptHintAck =
     "D_CORRUPT_HINTACK Table 28: d_corrupt is reserved and must be 0 for "
     "HintAck, unconditionally (denied is not an exception)";
+inline constexpr const char* kAParamRange =
+    "A_PARAM_RANGE Table 23/25/27: a_param is outside the opcode's parameter "
+    "namespace (ArithmeticData 0..4, LogicalData 0..3, Intent 0..1)";
 }  // namespace rule
 }  // namespace tl
