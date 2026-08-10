@@ -109,6 +109,20 @@ public:
   void poke(uint64_t addr, const uint8_t *src, size_t n);
   void peek(uint64_t addr, uint8_t *dst, size_t n) const;
 
+  // 调试辅助：把 [addr, addr + n) 覆盖到的 beat 按行打印到 stderr。
+  // const 且无副作用，不改变任何协议行为，所以不算「测试专用旋钮」——
+  // 但**调用它的语句不要提交**，理由同被它取代的那 8 处 printf：
+  // 本项目的失败报告（波形、按字节 diff）是刻意设计的，裸输出会把它们埋掉。
+  //
+  // 两个设计取向，与本仓库别处刻意相反：
+  //   * 区间外的字节印成 "--" 而**不 assert**。别处选择响亮崩掉是为了消灭静默
+  //     假绿，而这里是 debug 工具——你恰恰在东西已经不对时才会调它，且很可能
+  //     就是想看一个怀疑越界的地址。崩掉等于没有工具，印 "--" 则既不编造数值
+  //     也不阻断调试。
+  //   * 每行末尾附 little-endian 组装出的 data_t，可直接与波形里的 a_data /
+  //     d_data 逐位对比；含区间外字节的行不给这个数值，不拿 0 冒充真实内容。
+  void dump_mem(uint64_t addr, size_t n, const char *tag = nullptr) const;
+
   void tick();
   void handle_a_chan_req(Txn &req, Rsp &rsp);
   void read(uint64_t addr, uint64_t &data, uint8_t mask);
@@ -117,7 +131,7 @@ public:
   void arithmetic_data32(uint32_t data, uint32_t op);
   void do_a_chan_req(Txn &req, Rsp &rsp);
   bool range_valid(uint64_t start, uint64_t size) {
-    return start >= base_ && (start + size) < (base_ + bytes_);
+    return start >= base_ && (start + size) <= (base_ + bytes_);
   }
   bool handle_arith_op(uint64_t op_a, uint64_t op_b, uint64_t &res,
                        uint8_t mask, uint32_t size, AriOp subop);

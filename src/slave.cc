@@ -1,6 +1,7 @@
 #include "tl/slave.h"
 
 #include <cassert>
+#include <cinttypes>  // PRIx64：data_t 是 uint64_t，在别的平台上未必是 unsigned long
 #include <cstdio>
 #include <cstring>
 
@@ -28,6 +29,38 @@ void TlSlave::peek(uint64_t addr, uint8_t *dst, size_t n) const {
   assert(addr >= base_ && addr + n <= base_ + bytes_ && "peek out of range");
   for (size_t i = 0; i < n; ++i)
     dst[i] = mem_[addr + i - base_];
+}
+
+void TlSlave::dump_mem(uint64_t addr, size_t n, const char *tag) const {
+  const uint64_t w = p_.w;
+  const uint64_t first = addr & ~(w - 1);              // 向下对齐到 beat 起点
+  const uint64_t last = (addr + n + w - 1) & ~(w - 1); // 向上对齐到 beat 末端
+
+  std::fprintf(stderr,
+               "--- mem dump%s%s: 0x%" PRIx64 " +%zu  区间 [0x%" PRIx64
+               ", 0x%" PRIx64 ") ---\n",
+               tag ? " " : "", tag ? tag : "", addr, n, base_, base_ + bytes_);
+
+  for (uint64_t row = first; row < last; row += w) {
+    std::fprintf(stderr, "0x%08" PRIx64 ":", row);
+    bool all_in = true;
+    data_t beat = 0;
+    for (uint64_t i = 0; i < w; ++i) {
+      const uint64_t a = row + i;
+      if (a >= base_ && a < base_ + bytes_) {
+        const uint8_t b = mem_[a - base_];
+        std::fprintf(stderr, " %02x", b);
+        beat |= static_cast<data_t>(b) << (8 * i);
+      } else {
+        std::fprintf(stderr, " --");
+        all_in = false;
+      }
+    }
+    if (all_in)
+      std::fprintf(stderr, "  | 0x%016" PRIx64 "\n", beat);
+    else
+      std::fprintf(stderr, "  | (含区间外字节，不给 data_t)\n");
+  }
 }
 
 void TlSlave::read(uint64_t addr, uint64_t &data, uint8_t mask) {
@@ -74,7 +107,6 @@ bool TlSlave::handle_arith_op(uint64_t op_a, uint64_t op_b, uint64_t &res,
 
     merge_64(mask == 0xf0 ? lo32 : static_cast<uint64_t>(part_res),
              mask == 0xf0 ? static_cast<uint64_t>(part_res) : hi32, res);
-    printf("lo32:%lx, hi32:%lx, res:%lx,mask:%x\n", lo32, hi32, res, mask);
   } else {
     res = static_cast<uint64_t>(ari_evaluate<int64_t>(
         static_cast<int64_t>(op_a), static_cast<int64_t>(op_b), subop));
@@ -125,23 +157,12 @@ void TlSlave::do_a_chan_req(Txn &req, Rsp &rsp) {
     rsp.denied = !is_arith_op_valid(req.param);
     if (rsp.denied)
       break;
-    printf("%lx: ", req_addr_align);
-    for (auto i = 0; i < 8; i++) {
-      printf("%x ", mem_[req_addr_align + i - base_]);
-    }
-    printf("\n");
     read(req_addr_align, ori_data, mask);
     rsp.data = ori_data;
     rsp.denied = !handle_arith_op(ori_data, a_data, res_data, mask, req_bytes,
                                   static_cast<AriOp>(req.param));
     if (!rsp.denied)
       write(req_addr_align, res_data, mask);
-    printf("write :%lx to addr:%lx\n", res_data, req_addr_align);
-    printf("%lx: ", req_addr_align);
-    for (auto i = 0; i < 8; i++) {
-      printf("%x ", mem_[req_addr_align + i - base_]);
-    }
-    printf("\n");
     break;
   case OpA::LogicalData:
     rsp.denied = !is_logic_op_valid(req.param);
@@ -153,7 +174,6 @@ void TlSlave::do_a_chan_req(Txn &req, Rsp &rsp) {
                                 static_cast<LogOp>(req.param));
     if (!rsp.denied)
       write(req_addr_align, res_data, mask);
-    printf("write :%lx to addr:%lx\n", res_data, req_addr_align);
     break;
   case OpA::Intent:
     break;
