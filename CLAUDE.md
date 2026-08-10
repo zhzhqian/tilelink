@@ -8,7 +8,7 @@ TileLink 的 cycle-accurate C++ 模型，最终服务于 CPU simulator。
 拓扑固定为**一个 master（模拟 CPU）+ 一个 slave（模拟 cache）直连**，无 interconnect。
 
 conformance level 由 `LinkParams::level` 门控（`Level{UL, UH, C, None}`，默认 `UL`）：
-**TL-UL** 全部完成；**TL-UH** 的 Atomic + Hint 已有 testbench、DUT 待实现（见下方「当前状态」）；
+**TL-UL** 与 **TL-UH 的 Atomic + Hint** 全部完成（testbench + DUT）；
 TL-UH 的 burst 与 TL-C 尚未开始。
 
 项目采用**测试先行（TDD）**：testbench 与全部用例先写好，DUT 由开发者填。这条分工边界是硬约定：
@@ -53,22 +53,21 @@ cmake -S . -B build -DTL_SANITIZE=ON      # ASan + UBSan（端口层持互指裸
 
 ### 当前状态
 
-**TL-UL DUT 已实现完毕；TL-UH（Atomic + Hint）的 testbench 已交付，DUT 未实现。**
-
-因此**基线不再是全绿**，而是「292 绿 + 24 红，且红的全部带 `Atomic` / `Hint` 前缀」：
+**TL-UL 与 TL-UH（Atomic + Hint）的 DUT 均已实现完毕。基线是全绿：316/316。**
 
 ```bash
-cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 截至 2026-08-05：316 条，24 红
-cd build && ctest 2>&1 | grep -E '^\s+[0-9]+ - ' | grep -vE 'Atomic|Hint'   # 必须无输出
+cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 截至 2026-08-10：316/316
 ```
 
-**第二条命令才是真正的回归判据。** 那 24 条红是 TL-UH 的待实现规格（测试先行，与 TL-UL
-那轮的「初始提交：testbench，DUT 待实现」→「实现 DUT：213/213」同构），**不是失败**；
-而任何一条**不带** `Atomic` / `Hint` 前缀的红都是货真价实的回归。
+**任何一条红都是回归**，包括带 `Atomic` / `Hint` 前缀的。TL-UH 交付期间曾有过
+「292 绿 + 24 红，红的全部带 `Atomic`/`Hint` 前缀」的中间基线（测试先行，DUT 待实现），
+那个阶段已经结束，历史上的 `grep -vE 'Atomic|Hint'` 判据不要再用。
 
-不要为了让那 24 条变绿去改 `test/`——那等于删规格；要让它们变绿，只能按
-`include/tl/master.h` 义务 7-9 与 `include/tl/slave.h` 义务 7-11 实现
-`src/master.cc` / `src/slave.cc`，目标 316/316。
+红了先按上面的分工边界定位：**默认假设是 DUT 有 bug**，不要改 `test/` 让它变绿。
+唯一的例外是能证明该断言**对任何合规 DUT 都不可能满足**——`test_atomic.cc` 的串行化
+守卫就出过一次（`K=4, latency_n=3` 时 `ASSERT_LT(done()[K-1].a_cycle,
+done()[0].d_cycle)` 恒假，因为 A 通道一周期只能握手一次 ⟹ 需要 `latency_n >= 请求条数`）。
+门槛是「拿出恒假的证明」，不是「看起来 DUT 没错」。
 
 TL-UH 那轮的规格与实施记录见 `docs/superpowers/specs/2026-08-05-tl-uh-atomic-hint-design.md`
 与 `docs/superpowers/plans/2026-08-05-tl-uh-atomic-hint-part{1,2}.md`（两份 plan 末尾各有
