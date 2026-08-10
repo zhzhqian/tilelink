@@ -363,6 +363,12 @@ TEST(AtomicDeathTest, PushAtomicOnUlLinkAborts) {
 // **这 5 条每一条都必须先断言重叠真的发生了。** 少了那一行，用例在一个从不
 // 并发的链路上也会绿：第二条请求在第一条响应之后才发出时，串行化是平凡成立的，
 // 测试什么都没证明。这与 EveryK 背压的 offset 默认 0 是同一类陷阱。
+//
+// **选 latency_n 时必须满足 latency_n >= 请求条数。** A 通道一周期最多握手一次，
+// 故最快也只能 a_cycle[i] = a0 + i，而 d_cycle[0] = a0 + N：K 条请求要让
+// done()[K-1].a_cycle < done()[0].d_cycle 成立，需要 N > K-1。取 N == K-1 时两者
+// 恒等，守卫对**任何**合规 DUT 都永假 —— 交付时 ChainOfFour 与 SwapChain 就是
+// 这么写的（K=4, N=3），把两条正确的 DUT 行为判成了红。加请求条数时记得一起抬 N。
 
 TEST_F(AtomicTest, ConcurrentAtomicsSameAddressSerialize) {
   build(LinkParams{8, 4, Level::UH}, /*latency_n=*/2, /*depth=*/2);
@@ -391,7 +397,8 @@ TEST_F(AtomicTest, ConcurrentAtomicsSameAddressSerialize) {
 }
 
 TEST_F(AtomicTest, ConcurrentAtomicsChainOfFour) {
-  build(LinkParams{8, 4, Level::UH}, /*latency_n=*/3, /*depth=*/4);
+  // latency_n >= 4：见上方 N >= K 的说明，N=3 时下面那条守卫恒假
+  build(LinkParams{8, 4, Level::UH}, /*latency_n=*/4, /*depth=*/4);
   const uint8_t zero[8] = {};
   poke8(0x1000, zero);
 
@@ -419,7 +426,8 @@ TEST_F(AtomicTest, ConcurrentAtomicsChainOfFour) {
 TEST_F(AtomicTest, SwapChainSameAddress) {
   // **本组最值钱的一条。** ADD 可交换，顺序错了有时仍巧合正确；SWAP 不可
   // 交换，顺序一错立刻暴露：每条返回的旧值必须恰是上一条写入的值。
-  build(LinkParams{8, 4, Level::UH}, /*latency_n=*/3, /*depth=*/4);
+  // latency_n >= 4：同 ChainOfFour，N=3 时重叠守卫恒假
+  build(LinkParams{8, 4, Level::UH}, /*latency_n=*/4, /*depth=*/4);
   const uint8_t zero[8] = {};
   poke8(0x1000, zero);
 
