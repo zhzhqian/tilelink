@@ -33,7 +33,18 @@ struct WatchdogLimits {
   uint64_t outstanding_limit = 1000;
   // 容忍 slave 在**无豁免**（在途表为空）时拉低 a_ready 的连续周期数。
   // 有在途请求时 slave 可无限期拒绝 A（§5.2），那种情况不计入。
+  // **0 = 禁用该检测**：挂在 xbar 上游 link 的 monitor 用——正确的豁免判据是
+  // 「xbar 在**下游**有未答复消息」，而上游 monitor 看不见下游，照用本检查会
+  // 误报（设计文档 §5.4），由 TlXbarChecker 的 XBAR_A_STALL 接管。
   uint64_t a_stall_limit = 64;
+  // ---- xbar checker 用（多 master 轮新增，追加到末尾）----
+  // A beat 从上游握手到出现在下游的周期上限。默认取宽：N=4 + slave depth=1 时
+  // 队尾 beat 合法地等很久；具体用例可自行收紧。
+  uint64_t xbar_a_forward_limit = 512;
+  // D beat 从下游握手到出现在上游的周期上限。
+  uint64_t xbar_d_forward_limit = 512;
+  // 义务 11（下游无未答复请求时不得持续拒 A）的容忍周期数。
+  uint64_t xbar_a_stall_limit = 256;
 };
 
 class TlMonitor {

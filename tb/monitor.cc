@@ -252,7 +252,9 @@ void TlMonitor::sample(uint64_t cycle) {
   //
   // 缺了这一条，A 侧死锁是完全静默的：a_valid 高、a_ready 低跑五百个周期不会
   // 产生任何违规，因为 NO_PROGRESS 只看已经 fire 过的请求。
-  if (a_->valid && !*a_->ready && out_.empty()) {
+  // a_stall_limit == 0 是禁用哨兵（设计文档 §5.4）：xbar 上游 link 的 monitor
+  // 看不见下游，豁免判据在那里必然误报，改由 XBAR_A_STALL 接管。
+  if (w_.a_stall_limit != 0 && a_->valid && !*a_->ready && out_.empty()) {
     if (!a_stalling_) {
       a_stalling_       = true;
       a_stall_reported_ = false;

@@ -539,6 +539,21 @@ TEST_F(MonitorTest, SlaveMayRejectAIndefinitelyWhileSomethingIsOutstanding) {
   EXPECT_EQ(nviol(), 0u);
 }
 
+TEST_F(MonitorTest, AStallCheckDisabledWhenLimitZero) {
+  // a_stall_limit == 0 是禁用哨兵（设计文档 §5.4）：挂在 xbar 上游 link 的
+  // monitor 看不见下游，正确的豁免判据（下游有未答复消息）无从判断，照用会误报。
+  // 禁用后由 TlXbarChecker 的 XBAR_A_STALL 接管。
+  rebuild(WatchdogLimits{/*d_stall_limit=*/64, /*outstanding_limit=*/1000,
+                         /*a_stall_limit=*/0});
+  const ChanA a = legal_get(0x1000, 3, /*src=*/0);
+  a_out_.sig   = a;
+  a_out_.valid = true;
+  a_in_.ready  = false;
+  // 远超默认门槛 64 的停滞；哨兵生效则一条都不报。
+  for (int i = 0; i < 200; ++i) mon_->sample(cyc_++);
+  EXPECT_EQ(nviol(), 0u);
+}
+
 TEST_F(MonitorTest, NoStallViolationWhenMasterAcceptsWithinLimit) {
   rebuild(WatchdogLimits{/*d_stall_limit=*/4, /*outstanding_limit=*/1000});
   const ChanA a = legal_get(0x1000, 3, /*src=*/0);

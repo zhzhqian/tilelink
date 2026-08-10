@@ -80,5 +80,42 @@ inline constexpr const char* kDCorruptHintAck =
 inline constexpr const char* kAParamRange =
     "A_PARAM_RANGE Table 23/25/27: a_param is outside the opcode's parameter "
     "namespace (ArithmeticData 0..4, LogicalData 0..3, Intent 0..1)";
+
+// ---- 多 master / xbar 新增（设计文档 §5.2；规则文本前缀 XBAR_*）----
+inline constexpr const char* kXbarAPayload =
+    "XBAR_A_PAYLOAD implementation convention: downstream A beat must equal "
+    "the corresponding upstream A beat field-by-field except a_source";
+inline constexpr const char* kXbarASourceMap =
+    "XBAR_A_SOURCE_MAP implementation convention: down_source must equal "
+    "(link_id << up.o) | up_source";
+inline constexpr const char* kXbarANoInvent =
+    "XBAR_A_NO_INVENT §5.1: every downstream A handshake must correspond to "
+    "an upstream beat already handed over and not yet forwarded";
+inline constexpr const char* kXbarANoDrop =
+    "XBAR_A_NO_DROP §5 rule 2: an upstream A beat handed over to the xbar "
+    "must appear on the downstream link within a bounded number of cycles";
+inline constexpr const char* kXbarAStall =
+    "XBAR_A_STALL §5 rule 3i / §5.2: while the downstream link has no "
+    "unanswered request and the xbar holds no accepted-but-unforwarded beat, "
+    "it must not keep rejecting a presented A beat";
+inline constexpr const char* kXbarDRoute =
+    "XBAR_D_ROUTE §6.4 + implementation convention: a downstream D beat must "
+    "be forwarded to the upstream link d_source >> up.o";
+inline constexpr const char* kXbarDPayload =
+    "XBAR_D_PAYLOAD implementation convention: upstream D beat must equal the "
+    "corresponding downstream D beat field-by-field except d_source";
+inline constexpr const char* kXbarDSourceUnmap =
+    "XBAR_D_SOURCE_UNMAP implementation convention: upstream d_source must "
+    "equal down_d_source & ((1 << up.o) - 1)";
+inline constexpr const char* kXbarDNoInvent =
+    "XBAR_D_NO_INVENT §5.1: every upstream D beat must correspond to a "
+    "downstream D handshake";
+inline constexpr const char* kXbarDNoDrop =
+    "XBAR_D_NO_DROP §5 rule 2: a downstream D beat handed over to the xbar "
+    "must appear on the upstream link within a bounded number of cycles";
+inline constexpr const char* kXbarLatencyMin =
+    "XBAR_LATENCY_MIN obligation 8b + port protocol (design doc §3.6): "
+    "upstream d_cycle >= upstream a_cycle + 2 (pure-spec lower bound is +1; "
+    "the registered-A forwarding convention makes it +2)";
 }  // namespace rule
 }  // namespace tl
