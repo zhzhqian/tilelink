@@ -62,16 +62,16 @@ int log2_if_pow2(uint32_t v) {
 // 谓词与上报分开：ADD_FAILURE 无法被 EXPECT_NONFATAL_FAILURE 捕获（后者不允许
 // 语句引用 this 的非静态成员，而 push 正是 fixture 成员），所以把判断逻辑单独
 // 暴露出来，测试可以直接调用它。
-bool TlTb::validate_txn(const Txn& t, std::string* why) const {
+bool validate_txn(const LinkParams& p, const Txn& t, std::string* why) {
   // opcode 的 level 门控。放在最前面：一个 UL 链路上的 ArithmeticData 若被放行，
   // monitor 会报 A_OPCODE，矛头指向 DUT，而错在调用方。
   //
   // op > 7 必须先挡掉再查表 —— kAInfo 只有 8 项，且 op & 7 会把 9 别名成
   // PutPartialData（与 monitor 里同一条理由）。
   const uint8_t op = static_cast<uint8_t>(t.opcode);
-  if (op > 7 || !level_allows(kAInfo[op].level, p_.level)) {
+  if (op > 7 || !level_allows(kAInfo[op].level, p.level)) {
     *why = "opcode=" + std::to_string(op) +
-           " 在 level=" + std::to_string(static_cast<uint8_t>(p_.level)) +
+           " 在 level=" + std::to_string(static_cast<uint8_t>(p.level)) +
            " 的链路上非法（Table 12/13；UH 的 2/3/5 需要 level=1）";
     return false;
   }
@@ -88,15 +88,15 @@ bool TlTb::validate_txn(const Txn& t, std::string* why) const {
     return false;
   }
 
-  if (t.size > p_.max_size()) {
+  if (t.size > p.max_size()) {
     std::string hint;
     const int guess = log2_if_pow2(t.size);
-    if (guess >= 0 && guess <= static_cast<int>(p_.max_size())) {
+    if (guess >= 0 && guess <= static_cast<int>(p.max_size())) {
       hint = "; size 是 log2(bytes) 而非 bytes，你要的大概是 " +
              std::to_string(guess);
     }
     *why = "size=" + std::to_string(t.size) +
-           " 超过 max_size=" + std::to_string(p_.max_size()) + hint;
+           " 超过 max_size=" + std::to_string(p.max_size()) + hint;
     return false;
   }
 
@@ -108,13 +108,19 @@ bool TlTb::validate_txn(const Txn& t, std::string* why) const {
   }
 
   if (t.opcode == OpA::PutPartialData) {
-    const mask_t am = active_mask(p_, t.address, t.size);
+    const mask_t am = active_mask(p, t.address, t.size);
     if ((t.mask & ~am) != 0) {
       *why = "PutPartialData 的 mask 超出 active 区间（§7.2.3）";
       return false;
     }
   }
   return true;
+}
+
+// 成员版转发：test/test_tb.cc 的 12 处以成员形式调用，一字不改。
+bool TlTb::validate_txn(const Txn& t, std::string* why) const {
+  // 全局限定的必要性：成员名 validate_txn 会遮蔽同名自由函数。
+  return ::tl::validate_txn(p_, t, why);
 }
 
 size_t TlTb::push(const Txn& t) {

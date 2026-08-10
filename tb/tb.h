@@ -15,6 +15,12 @@
 
 namespace tl {
 
+// Txn 合法性谓词（size 不超过总线宽、address 按 size 对齐、PutPartialData 的
+// mask 在 active 区间内、opcode/param 的 level 门控）。原为 TlTb 成员，提取成
+// 自由函数供 MultiMasterTb 共享（设计文档 §8.2）——这属于 tb 内部共享，与
+// 「tb/ 和 src/ 的重复是刻意的」不冲突：那条规则约束的是参考模型与 DUT 之间。
+bool validate_txn(const LinkParams& p, const Txn& t, std::string* why);
+
 class TlTb : public ::testing::Test {
  protected:
   static constexpr uint64_t kBase  = 0x1000;
