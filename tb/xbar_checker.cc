@@ -169,19 +169,22 @@ void TlXbarChecker::sample(uint64_t cycle) {
   have_last_cycle_ = true;
   last_cycle_      = cycle;
 
-  // 顺序是 load-bearing：每条 link 的 D 先于 A（同周期 source 复用的串扰由单 link
-  // monitor 的 A_SOURCE_UNIQUE 负责，这里避免把「响应」错配给同周期的新请求）；
-  // 下游 D 先于下游 A 同理。
-  for (uint32_t i = 0; i < n_; ++i) {
-    const OutPort<ChanD>& d = *links_[i].d;
-    if (d.valid && *d.ready) handle_up_d(cycle, i, d.sig);
-  }
+  // 顺序是 load-bearing：
+  //  * 上游 A 先于上游 D —— fast_forward 注入会让两者同拍发生，延迟检查必须能
+  //    看到本拍刚登记的 a_cycle。合法 DUT 不受影响：master 到响应周期的下一拍
+  //    才能复用 source（寄存侧才知道响应到达），故合法行为里这两个事件永不同拍。
+  //    同拍 source 复用本身是 §6.4 违规，由上游 monitor 的 A_SOURCE_UNIQUE 负责。
+  //  * 下游 D 先于下游 A —— 下游 source 复用的同拍串扰同理规避。
   for (uint32_t i = 0; i < n_; ++i) {
     const OutPort<ChanA>& a = *links_[i].a;
     if (a.valid && *a.ready) {
       pend_a_[{i, a.sig.source}] = UpAPending{a.sig, cycle, false};
       lat_[{i, a.sig.source}]    = cycle;
     }
+  }
+  for (uint32_t i = 0; i < n_; ++i) {
+    const OutPort<ChanD>& d = *links_[i].d;
+    if (d.valid && *d.ready) handle_up_d(cycle, i, d.sig);
   }
   if (dn_d_->valid && *dn_d_->ready) {
     pend_d_[dn_d_->sig.source] = DownDPending{dn_d_->sig, cycle, false};
