@@ -62,7 +62,7 @@ ctest 2>&1 | grep '\*\*\*Failed' | grep -cvE 'Xbar|MultiMaster|MultiTiming|Multi
 **Files:**
 - Create: `test/test_multi_master.cc`
 
-- [ ] **Step 1: 24 条用例清单**
+- [x] **Step 1: 24 条用例清单**
 
 每个 master 用**可区分的 data pattern**（spec §8.3）：master i 的写数据统一为
 `pattern(i, k) = (0xA0 + i) << 56 | k`，读回比对同一 pattern——「响应被对调」这类 bug
@@ -95,7 +95,7 @@ ctest 2>&1 | grep '\*\*\*Failed' | grep -cvE 'Xbar|MultiMaster|MultiTiming|Multi
 | 23 | `MixedOpsContendedSmallRange` | N=4 全部打同一 64B 区域内的不同地址；完成且数据正确 |
 | 24 | `SixteenOutstandingAcrossTwoMasters` | N=2 各 8 条在途（共 16），slave depth=16 |
 
-- [ ] **Step 2: 构建 + 验证基线形态**
+- [x] **Step 2: 构建 + 验证基线形态**
 
 ```bash
 cmake --build build --target check 2>&1 | tail -3
@@ -105,7 +105,7 @@ cd build && ctest 2>&1 | grep '\*\*\*Failed' | grep -cvE 'MultiMaster'   # 期�
 
 抽查 2 条失败输出：应为 run_until_idle 超预算 + XBAR_A_STALL 噪音，无 ASan 报告。
 
-- [ ] **Step 3: sanitizer + 提交**
+- [x] **Step 3: sanitizer + 提交**
 
 ```bash
 git add test/test_multi_master.cc
@@ -123,7 +123,7 @@ git commit -m "test(xbar): 多 master 功能与并发 24 条（测试先行，DU
 **Files:**
 - Create: `test/test_multi_backpressure.cc`
 
-- [ ] **Step 1: `XbarBackpressureTest` 8 条**
+- [x] **Step 1: `XbarBackpressureTest` 8 条**
 
 1. `DRejectedThenRePresented`：master0 d_ready = `EveryK{k=4, offset=1}`（**offset=1 第一拍必拒**，
    CLAUDE.md 陷阱）；drive 一条 Get；最终 capture 成功；中途存在 `up_d(0).valid && !m_->D.ready`
@@ -139,7 +139,7 @@ git commit -m "test(xbar): 多 master 功能与并发 24 条（测试先行，DU
 7. `AllLinksContendForSingleDownstream`：N=4 同时 drive，slave latency=3；全部完成。
 8. `XbarIdleAfterBackpressureDrains`：背压排空后 `xbar_->idle()`、无悬空 valid。
 
-- [ ] **Step 2: `MultiMasterBackpressureTest` 6 条**
+- [x] **Step 2: `MultiMasterBackpressureTest` 6 条**
 
 9. `SlaveDepthLatencyMatrix`：循环 depth ∈ {1,2,4} × latency ∈ {0,1,3}（9 组），每组 rebuild，
    N=2 各 4 条；全部完成、零违规。
@@ -151,7 +151,7 @@ git commit -m "test(xbar): 多 master 功能与并发 24 条（测试先行，DU
 14. `NoWatchdogViolationsUnderWorstCombo`：最差组合跑完后显式断言 monitors + checker 零违规
     （尤其无 XBAR_A_STALL / NO_DROP）。
 
-- [ ] **Step 3: 构建 + 基线形态（351 绿 + 38 红，红全属 MultiBackpressure/Xbar 前缀）+ sanitizer + 提交**
+- [x] **Step 3: 构建 + 基线形态（351 绿 + 38 红，红全属 MultiBackpressure/Xbar 前缀）+ sanitizer + 提交**
 
 ```bash
 git add test/test_multi_backpressure.cc
@@ -169,7 +169,7 @@ checker 的 `XBAR_LATENCY_MIN` 只断言与配置无关的 `+2` 常量部分。
 **Files:**
 - Create: `test/test_multi_timing.cc`
 
-- [ ] **Step 1: 10 条用例**
+- [x] **Step 1: 10 条用例**
 
 1. `LowerBoundHoldsUnderNoBackpressure`：N=2，latency ∈ {0,1,2,3} 循环 rebuild；每条响应
    `d_cycle >= a_cycle + latency + 2`。
@@ -188,7 +188,7 @@ checker 的 `XBAR_LATENCY_MIN` 只断言与配置无关的 `+2` 常量部分。
     （>= 总条数 8 - 2），断言 `m0.done()[3].a_cycle < m0.done()[0].d_cycle` 成立且
     run_until_idle 预算取总条数 ×(latency+3) 足够。
 
-- [ ] **Step 2: 构建 + 基线形态（351 绿 + 48 红）+ sanitizer + 提交**
+- [x] **Step 2: 构建 + 基线形态（351 绿 + 48 红）+ sanitizer + 提交**
 
 ```bash
 git add test/test_multi_timing.cc
@@ -205,7 +205,7 @@ quiescent 前进性——有限请求 + 有限 budget 必须完成。
 **Files:**
 - Create: `test/test_multi_fairness.cc`
 
-- [ ] **Step 1: 8 条用例**
+- [x] **Step 1: 8 条用例**
 
 1. `QuiescentTwoMastersBothComplete`：N=2 各 4 条；run_until_idle（宽预算）成功。
 2. `QuiescentFourMastersAllComplete`：N=4 × 6。
@@ -219,7 +219,7 @@ quiescent 前进性——有限请求 + 有限 budget 必须完成。
 7. `SporadicDuringSustainedLoad`：m0 每 idle 就补货（4 轮），m1 开局 1 条；终态全部完成。
 8. `N1QuiescentBaseline`：N=1 退化基线完成。
 
-- [ ] **Step 2: 构建 + 基线形态（351 绿 + 56 红）+ sanitizer + 提交**
+- [x] **Step 2: 构建 + 基线形态（351 绿 + 56 红）+ sanitizer + 提交**
 
 ```bash
 git add test/test_multi_fairness.cc
@@ -233,7 +233,7 @@ git commit -m "test(xbar): quiescent 前进性 8 条（测试先行，DUT 待实
 **Files:**
 - Modify: `CLAUDE.md`
 
-- [ ] **Step 1: 更新「当前状态」一节**
+- [x] **Step 1: 更新「当前状态」一节**
 
 要点：
 - 基线：**351 绿 + 56 红**（总 407）；红的判据 `grep -E 'Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure'`。
@@ -244,7 +244,7 @@ git commit -m "test(xbar): quiescent 前进性 8 条（测试先行，DUT 待实
 - 目录归属表加 `TlXbar`。
 - 引用本轮 spec 与两份 plan。
 
-- [ ] **Step 2: 全量验证 + 提交**
+- [x] **Step 2: 全量验证 + 提交**
 
 ```bash
 cmake --build build --target check 2>&1 | tail -3          # 351 绿 + 56 红
@@ -267,3 +267,35 @@ git commit -m "docs: CLAUDE.md 基线切换 —— 351 绿 + 56 红（多 master
 
 开发者按 `include/tl/xbar.h` 的 12 条义务实现 `src/xbar.cc`，目标 407/407 全绿。
 56 条红即待实现清单；`XBAR_*` 规则文本与失败报告（死锁快照、波形）直接指出缺口。
+
+---
+
+## 附录：as-built 状态与交付后修正
+
+**执行日期：** 2026-08-10。Task 9-13 全部完成。
+
+### 终态
+
+```
+407 条总数：351 绿 + 56 红
+红 = 24 MultiMasterTest + 8 XbarBackpressureTest + 6 MultiMasterBackpressureTest
+   + 10 MultiTimingTest + 8 MultiFairnessTest
+非红组失败项：0（ctest | grep Failed | grep -cvE 'Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure'）
+ASan/UBSan 报告：0 —— 红全部是干净的 gtest 断言失败（run_until_idle 超预算 +
+死锁报告 + XBAR_A_STALL 预期噪音）
+```
+
+计划预测「约 56 条红」，实际恰好 56 条，且**无一条在骨架下意外变绿**——每条用例
+都真实依赖 xbar 的转发行为，没有空转假绿。
+
+### 与计划的偏差
+
+无实质偏差。仅一处编译期修正：`&pattern(i, k)` 不能取临时对象的地址，
+先落局部变量再 `poke`。
+
+### 下一步
+
+DUT 侧：按 `include/tl/xbar.h` 的 12 条义务实现 `src/xbar.cc`，目标 407/407 全绿。
+56 条红即待实现清单；失败报告（死锁快照里的各 link valid/ready、跨 link 紧凑波形）
+与 `XBAR_*` 规则文本直接指出缺口。实现时最易踩的两点（spec §3.5/§4.1）：
+下游 D 的输入缓冲是强制项（先承诺后知道），以及端口容器的一次性定尺寸。

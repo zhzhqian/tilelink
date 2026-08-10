@@ -5,18 +5,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## 项目定位
 
 TileLink 的 cycle-accurate C++ 模型，最终服务于 CPU simulator。
-拓扑固定为**一个 master（模拟 CPU）+ 一个 slave（模拟 cache）直连**，无 interconnect。
+拓扑为 **N master → `TlXbar`（仲裁 + source ID 重映射）→ 1 slave（模拟 cache）**
+（N >= 1；`N == 1` 是合法退化情形）。多 slave / 宽度转换 / 协议降级不在范围内。
 
 conformance level 由 `LinkParams::level` 门控（`Level{UL, UH, C, None}`，默认 `UL`）：
 **TL-UL** 与 **TL-UH 的 Atomic + Hint** 全部完成（testbench + DUT）；
+多 master / crossbar 的 testbench 已交付，**`TlXbar` 的 DUT 待实现**（`src/xbar.cc`）；
 TL-UH 的 burst 与 TL-C 尚未开始。
 
 项目采用**测试先行（TDD）**：testbench 与全部用例先写好，DUT 由开发者填。这条分工边界是硬约定：
 
 | 目录 | 归属 | 内容 |
 |---|---|---|
-| `include/tl/`、`src/` | 开发者实现（DUT） | `TlMaster`、`TlSlave` |
-| `tb/`、`test/` | 设计方提供（规格） | monitor、scoreboard、stub、fixture、全部用例 |
+| `include/tl/`、`src/` | 开发者实现（DUT） | `TlMaster`、`TlSlave`、`TlXbar` |
+| `tb/`、`test/` | 设计方提供（规格） | monitor、xbar checker、scoreboard、stub、fixture、全部用例 |
 
 **改代码前先确认自己在哪一侧。** 测试只依赖 `include/tl/` 中的声明；当一条集成测试失败时，默认假设是
 DUT 有 bug，而不是去改 `test/` 让它变绿——那等于删掉规格。
@@ -26,6 +28,8 @@ DUT 有 bug，而不是去改 `test/` 让它变绿——那等于删掉规格。
 - `tilelink_spec_1.8.1.pdf` —— 仓库根目录，权威出处
 - `docs/superpowers/specs/2026-07-29-tl-ul-testbench-design.md` —— 设计规格：tick 契约、20 条不变式、用例清单、附录 A 规则速查、附录 B spec 勘误
 - `docs/superpowers/plans/2026-07-29-tl-ul-testbench-part{1,2}.md` —— 实施计划 + **附录：as-built 状态与交付后修正**（含端口接口被重新设计的记录）
+- `docs/superpowers/specs/2026-08-05-tl-uh-atomic-hint-design.md` / `plans/...-part{1,2}.md` —— TL-UH Atomic + Hint 轮
+- `docs/superpowers/specs/2026-08-10-multi-master-xbar-design.md` / `plans/...-part{1,2}.md` —— 多 master + crossbar 轮（本轮）
 - `docs/tilelink-messages.md` —— 按通道的消息分类与强制响应配对表
 
 ## 构建与测试
@@ -53,15 +57,21 @@ cmake -S . -B build -DTL_SANITIZE=ON      # ASan + UBSan（端口层持互指裸
 
 ### 当前状态
 
-**TL-UL 与 TL-UH（Atomic + Hint）的 DUT 均已实现完毕。基线是全绿：316/316。**
+**多 master + crossbar 轮：testbench 与用例已交付，`TlXbar` 的 DUT 待实现。
+基线是 351 绿 + 56 红（总 407）。**
 
 ```bash
-cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 截至 2026-08-10：316/316
+cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 截至 2026-08-10：351/407
+ctest 2>&1 | grep 'Failed' | grep -cvE 'Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure'  # 期望 0
 ```
 
-**任何一条红都是回归**，包括带 `Atomic` / `Hint` 前缀的。TL-UH 交付期间曾有过
-「292 绿 + 24 红，红的全部带 `Atomic`/`Hint` 前缀」的中间基线（测试先行，DUT 待实现），
-那个阶段已经结束，历史上的 `grep -vE 'Atomic|Hint'` 判据不要再用。
+红的判据：**失败项全部匹配 `Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure`
+前缀**（gtest suite 名），即 `test/test_multi_*.cc` 的全部用例。红的形态是
+`run_until_idle` 超预算 + 死锁报告 + `XBAR_A_STALL` 噪音——这是 TDD 的预期状态。
+开发者按 `include/tl/xbar.h` 的 12 条实现义务填完 `src/xbar.cc` 后，基线改回
+「全绿 407/407，任何一条红都是回归」。
+
+历史判据不要再用：TL-UH 期间的 `grep -vE 'Atomic|Hint'`（292 绿 + 24 红）已结束。
 
 红了先按上面的分工边界定位：**默认假设是 DUT 有 bug**，不要改 `test/` 让它变绿。
 唯一的例外是能证明该断言**对任何合规 DUT 都不可能满足**——`test_atomic.cc` 的串行化
@@ -88,7 +98,11 @@ cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j && (cd 
 ### tick 契约（最重要的一条，见 spec §5）
 
 顶层每周期**严格按此顺序**推进，`master.tick()` → `slave.tick()` → `monitor.sample(cycle)`。
-由此推出的不对称职责，两个 DUT 都必须遵守：
+多 master 拓扑扩展为 `master[0..N-1].tick()`（**link_id 升序固定**）→ `xbar.tick()` →
+`slave.tick()` → 各 monitor `sample()` → `TlXbarChecker::sample()`。xbar 上游是 slave 角色、
+下游是 master 角色，四个端口角色的组合/寄存属性由该顺序完全决定（见 `include/tl/xbar.h`
+头注与 multi-master spec §3.4）。单 master 直连（`TlTb`）仍是上表的顺序。
+由此推出的不对称职责，DUT 都必须遵守：
 
 | | master（**寄存侧**） | slave（**组合侧**） |
 |---|---|---|
