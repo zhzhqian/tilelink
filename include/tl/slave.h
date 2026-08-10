@@ -2,8 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 #include <queue>
+#include <vector>
 
 #include "tl/port.h"
 #include "tl/types.h"
@@ -58,7 +58,8 @@ namespace tl {
 // 8. Atomic 的 denied 情形（size < kMinAtomicSize、或范围外地址）：
 //      AccessAckData{denied = 1, corrupt = 1}（§7.2.5 + §4.4）
 //      内存**逐字节不变**（§4.4："nor change its contents"）
-//      **仍必须回声 d_size，不得降级成 AccessAck**（Table 15 的强制配对无 denied 例外）
+//      **仍必须回声 d_size，不得降级成 AccessAck**（Table 15 的强制配对无
+//      denied 例外）
 //
 // 9. Intent：
 //      in-range  -> HintAck{denied = 0, corrupt = 0}，**什么都不做**
@@ -69,9 +70,11 @@ namespace tl {
 //      d_size = a_size（Table 28："2^n bytes were hinted about"）
 //      内存**逐字节不变**（§8："they never modify the value of data"）
 //
-// 10. 同地址多在途操作必须串行化（§6.5："there are only three visible states"）。
-//     实现上的含义：效果必须在 accept 时生效，**不能推迟到响应发出时**。否则两条
-//     同地址 ADD 1 会都返回旧值 0、内存终值 1 而非 2。
+// 10. 同地址多在途操作必须串行化（§6.5："there are only three visible
+// states"）。
+//     实现上的含义：效果必须在 accept
+//     时生效，**不能推迟到响应发出时**。否则两条 同地址 ADD 1 会都返回旧值
+//     0、内存终值 1 而非 2。
 //
 // 11. **绝不能因「level == UL 却收到 UH opcode」而 assert。**
 //     这个防御性断言会打死 StubMasterRealSlaveTb：该 fixture 的唯一用途就是让
@@ -86,7 +89,7 @@ struct ReqList {
   Txn req;
 };
 class TlSlave {
- public:
+public:
   // 低于此宽度的 atomic 一律 denied。
   //
   // 暴露成公开常量而非让测试写死 2：写死会让「调整这个门槛」变成一次跨文件的
@@ -96,35 +99,121 @@ class TlSlave {
   static constexpr uint8_t kMinAtomicSize = 2;
 
   // [base, base + bytes) 之外的地址一律 denied。base 与 bytes 须按 p.w 对齐。
-  TlSlave(const LinkParams& p, uint64_t base, uint64_t bytes,
+  TlSlave(const LinkParams &p, uint64_t base, uint64_t bytes,
           uint32_t latency_n, uint32_t depth = 1);
 
-  InPort<ChanA>  A;
+  InPort<ChanA> A;
   OutPort<ChanD> D;
 
   // 绕过协议直接读写内存，用于预置初值与结果核对。
-  void poke(uint64_t addr, const uint8_t* src, size_t n);
-  void peek(uint64_t addr, uint8_t* dst, size_t n) const;
+  void poke(uint64_t addr, const uint8_t *src, size_t n);
+  void peek(uint64_t addr, uint8_t *dst, size_t n) const;
 
   void tick();
-  void handle_simple(Txn &req, Rsp &rsp);
+  void handle_a_chan_req(Txn &req, Rsp &rsp);
   void read(uint64_t addr, uint64_t &data, uint8_t mask);
   void write(uint64_t addr, uint64_t data, uint8_t mask);
+  void arithmetic_data(uint64_t data, uint32_t size, uint32_t op);
+  void arithmetic_data32(uint32_t data, uint32_t op);
+  void do_a_chan_req(Txn &req, Rsp &rsp);
+  bool range_valid(uint64_t start, uint64_t size) {
+    return start >= base_ && (start + size) < (base_ + bytes_);
+  }
+  bool handle_arith_op(uint64_t op_a, uint64_t op_b, uint64_t &res,
+                       uint8_t mask, uint32_t size, AriOp subop);
 
- private:
+  bool handle_log_op(uint64_t op_a, uint64_t op_b, uint64_t &res,
+                     uint8_t mask, uint32_t size,  LogOp subop);
+  void fill_rsp_ack(Rsp &rsp, OpA op) {
+    switch (op) {
+    case OpA::Get:
+    case OpA::ArithmeticData:
+    case OpA::LogicalData:
+      rsp.opcode = OpD::AccessAckData;
+      rsp.corrupt = rsp.denied;
+      break;
+    case OpA::PutFullData:
+    case OpA::PutPartialData:
+      rsp.opcode = OpD::AccessAck;
+      break;
+    case OpA::Intent:
+      rsp.opcode = OpD::HintAck;
+      break;
+    default:
+      rsp.opcode = OpD::AccessAck;
+    }
+  }
+  bool is_arith_op_valid(uint8_t op) {
+    switch(static_cast<AriOp>(op)) {
+      case AriOp::MIN:
+      case AriOp::MAX:
+      case AriOp::MINU:
+      case AriOp::MAXU:
+      case AriOp::ADD:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  bool is_logic_op_valid(uint8_t op) {
+    switch(static_cast<LogOp>(op)) {
+      case LogOp::XOR:
+      case LogOp::OR:
+      case LogOp::AND:
+      case LogOp::SWAP:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  template <class T> T ari_evaluate(T op1, T op2, AriOp op) {
+    using UT = typename std::make_unsigned<T>::type;
+    switch (op) {
+    case (AriOp::MIN):
+      return static_cast<T>(op1 < op2 ? op1 : op2);
+    case (AriOp::MAX):
+      return static_cast<T>(op1 > op2 ? op1 : op2);
+    case (AriOp::MINU):
+      return static_cast<T>(static_cast<UT>(op1) < static_cast<UT>(op2) ? op1 : op2);
+    case (AriOp::MAXU):
+      return static_cast<T>(static_cast<UT>(op1) > static_cast<UT>(op2) ? op1 : op2);
+    case (AriOp::ADD):
+      return static_cast<T>(op1 + op2);
+    default:
+      return 0;
+    }
+  }
+
+  template <class T> T log_evaluate(T op1, T op2, LogOp op) {
+    switch (op) {
+    case (LogOp::XOR):
+      return static_cast<T>(op1 ^ op2);
+    case (LogOp::OR):
+      return static_cast<T>(op1 | op2);
+    case (LogOp::AND):
+      return static_cast<T>(op1 & op2);
+    case (LogOp::SWAP):
+      return static_cast<T>(op2);
+    default:
+      return 0;
+    }
+  }
+
+private:
   LinkParams p_;
-  uint64_t   base_;
-  uint64_t   bytes_;
-  uint32_t   latency_n_;
-  uint32_t   depth_;
-  uint64_t   cycle_ = 0;
+  uint64_t base_;
+  uint64_t bytes_;
+  uint32_t latency_n_;
+  uint32_t depth_;
+  uint64_t cycle_ = 0;
   std::vector<uint8_t> mem_;
   std::queue<ReqList> a_req_q;
-  
 
   // TODO(impl): 以下状态需要实现者补齐——
   //   * 在途队列（FIFO）：{ChanD 预构造响应, ready_cycle}
   //   * 当前正在 present 的 D beat（被拒后需保持/重新 present）
 };
 
-}  // namespace tl
+} // namespace tl

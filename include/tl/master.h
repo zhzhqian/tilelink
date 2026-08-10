@@ -102,6 +102,21 @@ class TlMaster {
   std::queue<Txn> a_req_fly;
   std::queue<Txn> d_req_fly;
 
+  Level A_op_to_level(OpA op) {
+    switch(op) {
+      case OpA::Get:
+      case OpA::PutFullData:
+      case OpA::PutPartialData:
+        return Level::UL;
+      case OpA::ArithmeticData:
+      case OpA::LogicalData:
+      case OpA::Intent:
+        return Level::UH;
+      default:
+        return Level::None;
+    }
+  }
+
 uint8_t make_bit_mask(uint64_t addr, uint32_t size, uint32_t width) {
   uint8_t mask =0;
   uint64_t beat_off = addr & (width - 1);

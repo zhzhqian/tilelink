@@ -14,6 +14,7 @@ TlMaster::TlMaster(const LinkParams& p, uint32_t d_buf_depth)
     }
 
 void TlMaster::push(const Txn& t) {
+  assert(A_op_to_level(t.opcode) <= p_.level);
   a_req_fly.push(t);
 }
 
