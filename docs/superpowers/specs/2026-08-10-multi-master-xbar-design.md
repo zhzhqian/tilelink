@@ -180,27 +180,44 @@ N 个 master 之间无端口耦合，顺序在语义上任意，但**必须固�
 缓冲**——这就是下面义务里说的「旁路」，它让最优情形的 D 方向延迟停在 `+1` 拍。但这不改变结论：
 缓冲是为「转发不出去」那一支存在的。
 
-### 3.6 延迟下界：从 tick 契约推出的硬约束
+### 3.6 延迟：一条硬下界 + 一条实现约定
+
+要把两者分清，否则 timing 用例会建立在错误前提上。
+
+**D 方向的 `+1` 是硬的**，由端口协议强制：
 
 | 步骤 | 依据 |
 |---|---|
-| 上游 A 在周期 `T` 握手 | xbar 组合算 `a_ready[i]` |
-| 下游 A 最早 `T+1` | xbar 在 `T` 的 tick 里已算完下游 `a_valid`，不可能同周期 present |
-| 下游 D 最早 `T+1+latency_n` | slave 义务 1 |
-| 上游 D 最早 `T+latency_n+2` | xbar 只能寄存检测下游 D，最早下一拍 `fire()` 到、同拍旁路出去 |
+| 下游 D 在周期 `X` 握手 | slave 驱动 `d_valid`，xbar 上一拍设的 `D.ready` 为高 |
+| xbar 最早 `X+1` 才知道 | xbar 是接收侧，`D.fire()` 读到的 `*D.valid` 必然是上周期值（slave 在 xbar 之后 tick） |
+| 上游 D 最早 `X+1` | 得知的那一拍可以旁路直接 present（§3.5 末段） |
 
-所以：
+**A 方向的 `+1` 是实现选择，不是下界。** xbar 在同一个 tick 里**先**组合捕获上游 A
+（master 已 tick 过，`*a_valid` 是本周期值），**再**驱动下游 `A.valid`，完全可行——那是
+valid→valid 路径，§4.1 只禁 ready→valid。所以一个组合转发 A 的 xbar 也是合规的。
+
+于是有两个不同的数：
 
 ```
-上游 d_cycle >= 上游 a_cycle + latency_n + 2
-retire_cycle == 上游 d_cycle + 1      （不变，仍来自 master 的 D 寄存输入）
+纯 spec 下界（对任何合规实现成立，含组合转发 A 的实现）：
+    上游 d_cycle >= 上游 a_cycle + latency_n + 1
+
+本项目对 DUT 的约定（义务 8b：寄存转发 A）：
+    上游 d_cycle == 上游 a_cycle + latency_n + 2      （无背压、无竞争、缓冲深度 1）
+
+两者共同的不变量：
+    retire_cycle == 上游 d_cycle + 1                  （仍来自 master 的 D 寄存输入）
 ```
 
-**`Rsp` 三个周期字段的语义一字不改。** `retire = d_cycle + 1` 恒差 1 拍照旧成立，`a_cycle` 仍指
-**上游** A 握手周期。
+**为什么把 A 方向钉成寄存转发**（义务 8b）：用户选定的是「寄存 xbar，单相 tick」，而组合转发 A
+会让延迟随实现摇摆，`test_multi_timing.cc` 就只能写弱断言。钉死之后 `+2` 成为可断言的等式。
+这是**实现约定**，头文件注释里必须与纯 spec 下界并列写出，以免后来者当成协议要求。
 
-下界对任何合规实现成立 → 由 `XBAR_LATENCY_MIN` 断言。无背压、无竞争、缓冲深度 1 时的**等号**
-是本项目对 DUT 的最小延迟约定（spec 只要求下界）→ 单独一组 timing 用例断言，文件头标清这一点。
+**`Rsp` 三个周期字段的语义一字不改。** `retire = d_cycle + 1` 恒差 1 拍照旧成立，
+`a_cycle` 仍指**上游** A 握手周期。
+
+`XBAR_LATENCY_MIN` 断言 `+2`（依据是义务 8b + 端口协议，即约定 + 契约，**不是**纯 spec）。
+纯 spec 下界 `+1` 记录在此备查：若将来要支持组合转发 A 的 xbar，改的是这条规则而非 timing 用例。
 
 ---
 
@@ -269,7 +286,14 @@ class TlXbar {
 7. 下游 `D.ready` 只能由该缓冲余量决定：不得依赖上游任何 link 的 `d_ready`，也不得因下游
    `A.valid` 为高而拉低（§4.2 点名后者是死锁源）。允许在缓冲为空且上游当拍可接收时旁路转发，
    但缓冲槽位必须始终为「上游拒收」预留。
-8. 下游 A 握手用寄存检测：`tick()` 开头读到的 `*A.ready` 是上周期值。
+8. 下游 A 握手用寄存检测：`tick()` 开头 `A.has_fired()` 反映的是**上周期**的握手
+   （slave 在 xbar 之后 tick，它在周期 `T` 调 `A.fire()` 落的锁，xbar 到 `T+1` 才轮询到）。
+
+8b. **寄存转发 A**：上游 A 在周期 `T` 被接受，下游最早在 `T+1` present。
+
+   这是**实现约定，不是 spec 要求**——组合转发（同一个 tick 内先捕获上游、再驱动下游 `A.valid`）
+   也是合规的，因为那是 valid→valid 路径而 §4.1 只禁 ready→valid。钉死它是为了让延迟成为
+   可断言的等式，见设计文档 §3.6。
 
 **路由与前进性**
 
@@ -341,12 +365,16 @@ class TlXbar {
 
 | 规则 | 内容 | 依据 |
 |---|---|---|
-| `XBAR_LATENCY_MIN` | 上游 `d_cycle >= 上游 a_cycle + 2` | tick 契约推论（§3.6） |
+| `XBAR_LATENCY_MIN` | 上游 `d_cycle >= 上游 a_cycle + 2` | 义务 8b + 端口协议（§3.6） |
 
 **为什么是 `+2` 而不是 §3.6 的 `+ latency_n + 2`**：checker 只观察线上信号，**不知道 slave 的
-`latency_n`**（那是 slave 的构造参数，checker 拿不到也不该拿）。`+2` 是把 `latency_n = 0` 代入后
-得到的、与 slave 配置无关的普适下界，故它才是 checker 能断言的部分。带 `latency_n` 的完整公式
-由 `test_multi_timing.cc` 断言——那里 fixture 知道自己传了什么 `latency_n`。
+`latency_n`**（那是 slave 的构造参数，checker 拿不到也不该拿）。`+2` 是把 `latency_n = 0` 代入
+后得到的、与 slave 配置无关的常量部分。带 `latency_n` 的完整等式由 `test_multi_timing.cc` 断言
+——那里 fixture 知道自己传了什么 `latency_n`。
+
+**这一条的依据是「约定 + 契约」，不是纯 spec。** 纯 spec 下界是 `+1`（§3.6）：组合转发 A 的
+xbar 也合规，只是本项目用义务 8b 排除了它。若将来要支持组合转发，改这条规则的常量，
+**不要**去改 timing 用例。
 
 看门狗阈值追加到 `WatchdogLimits` **末尾**（同型相邻字段的既有约定）：
 `xbar_a_forward_limit`（A beat 从上游握手到出现在下游的周期上限）、
@@ -646,7 +674,7 @@ cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j && (cd 
 | `XBAR_D_SOURCE_UNMAP` | `up = down & ((1 << up.o) - 1)` | 实现约定 |
 | `XBAR_D_NO_INVENT` | 上游 D 必须有对应的下游 D | §5.1 |
 | `XBAR_D_NO_DROP` | 下游 D 必须有限周期内到上游 | §5 rule 2 |
-| `XBAR_LATENCY_MIN` | 上游 `d_cycle >= a_cycle + 2` | tick 契约推论 §3.6 |
+| `XBAR_LATENCY_MIN` | 上游 `d_cycle >= a_cycle + 2` | 义务 8b + 端口协议 §3.6（纯 spec 下界是 `+1`） |
 
 **故意不检测**：仲裁公平性（§5.3）。
 
@@ -679,6 +707,12 @@ defined.」并给了一个「M 用 0-2、N 重映射到 4-5、故意留空 3 以
 ### B.3 xbar 的 tick 位置不是自由选择
 
 `master → xbar → slave` 这个顺序一旦确定，xbar 四个端口角色的组合/寄存属性就被完全决定
-（§3.4），下游 D 的输入缓冲随之成为强制项（§3.5），最小延迟 `+2` 也随之成为硬下界（§3.6）。
-换成 `master → slave → xbar` 会让 xbar 的下游 A 变成组合侧、上游 D 变成寄存侧，
+（§3.4），下游 D 的输入缓冲随之成为强制项（§3.5），**D 方向的最小延迟 `+1` 也随之成为硬下界**
+（§3.6）。换成 `master → slave → xbar` 会让 xbar 的下游 A 变成组合侧、上游 D 变成寄存侧，
 义务表整体翻转。**改这个顺序等于改整份义务表**，不要当作实现细节调整。
+
+**但 A 方向的 `+1` 不在这份推论里**——它是义务 8b 单独钉下的实现约定。写 plan 时逐周期核对
+端口协议才发现这一点：本文档初稿把它误算成硬下界，理由是「xbar 在周期 `T` 的 tick 里已算完
+下游 `a_valid`」。那个理由不成立，因为 xbar 可以在同一个 tick 内**先**组合捕获上游 A、**再**
+驱动下游 `A.valid`。留此记录，因为「某个延迟是 spec 强制还是我们选的」这个区分，一旦搞错就会
+让 timing 用例建立在错误前提上。
