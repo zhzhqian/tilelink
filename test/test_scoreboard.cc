@@ -442,3 +442,109 @@ TEST_F(ScoreboardTest, HintDoesNotWrite) {
   // §8："they never modify the value of data"
   EXPECT_EQ(std::memcmp(out, init, 8), 0);
 }
+
+// ---- 多 master / accept-order 路径（设计文档 §7）----
+
+namespace {
+Txn put_full(uint64_t addr, data_t data) {
+  Txn t;
+  t.opcode  = OpA::PutFullData;
+  t.address = addr;
+  t.size    = 3;
+  t.data    = data;
+  return t;
+}
+Txn get_txn(uint64_t addr) {
+  Txn t;
+  t.opcode  = OpA::Get;
+  t.address = addr;
+  t.size    = 3;
+  return t;
+}
+Rsp rsp_for(size_t idx, data_t data, bool denied = false) {
+  Rsp r;
+  r.txn_index = idx;
+  r.data      = data;
+  r.denied    = denied;
+  r.opcode    = OpD::AccessAckData;
+  r.size      = 3;
+  return r;
+}
+}  // namespace
+
+TEST_F(ScoreboardTest, MultiMasterKeysDoNotCollide) {
+  // 同 txn_index、不同 master_id 不得互相覆盖：内部 key 是
+  // (master_id << 32) | txn_index（设计文档 §7.1）。
+  sb_->apply(0, 5, put_full(0x1000, 0xAAAAAAAAAAAAAAAAull));
+  sb_->apply(1, 5, put_full(0x1008, 0xBBBBBBBBBBBBBBBBull));
+  EXPECT_EQ(sb_->pending(), 2u);
+
+  sb_->check(1, rsp_for(5, 0));
+  EXPECT_EQ(sb_->pending(), 1u);
+  sb_->check(0, rsp_for(5, 0));
+  EXPECT_EQ(sb_->pending(), 0u);
+  EXPECT_EQ(nmis(), 0u);
+
+  uint8_t out[16] = {};
+  sb_->peek(0x1000, out, 16);
+  const uint8_t exp[16] = {0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,
+                           0xBB,0xBB,0xBB,0xBB,0xBB,0xBB,0xBB,0xBB};
+  EXPECT_EQ(std::memcmp(out, exp, 16), 0);
+}
+
+TEST_F(ScoreboardTest, AcceptOrderEvaluationSurvivesReversedRetire) {
+  // spec §7.2 的核心场景：两个 master 写同一地址，上游 retire 顺序与下游
+  // accept 顺序相反。求值在 apply（下游 A 握手）时刻完成，故反序 check 不得失配。
+  sb_->apply(0, 0, put_full(0x1000, 0x1111111111111111ull));
+  sb_->apply(1, 0, put_full(0x1000, 0x2222222222222222ull));
+
+  // 反序 retire：master1 的响应先到
+  sb_->check(1, rsp_for(0, 0));
+  sb_->check(0, rsp_for(0, 0));
+  EXPECT_EQ(nmis(), 0u);
+
+  // 参考内存终值 == 后 accept 的那条（与 slave 一致）
+  uint8_t out[8] = {};
+  sb_->peek(0x1000, out, 8);
+  const uint8_t exp[8] = {0x22,0x22,0x22,0x22,0x22,0x22,0x22,0x22};
+  EXPECT_EQ(std::memcmp(out, exp, 8), 0);
+}
+
+TEST_F(ScoreboardTest, AcceptOrderGetReadsApplyTimeMemory) {
+  // Get 的期望数据在 apply 时刻冻结：先 accept 的 Put 写入 X，随后 accept 的
+  // Get 必须期望读到 X，即使 check 顺序相反。
+  sb_->apply(1, 0, put_full(0x1000, 0xC3C3C3C3C3C3C3C3ull));
+  sb_->apply(0, 0, get_txn(0x1000));
+
+  sb_->check(0, rsp_for(0, 0xC3C3C3C3C3C3C3C3ull));
+  sb_->check(1, rsp_for(0, 0));
+  EXPECT_EQ(nmis(), 0u);
+
+  // 对照相：喂旧值（apply 之前的内存）必须恰好失配一次
+  auto sb2 = std::make_unique<TlScoreboard>(p_, kBase, kBytes);
+  sb2->apply(1, 0, put_full(0x1000, 0xC3C3C3C3C3C3C3C3ull));
+  sb2->apply(0, 0, get_txn(0x1000));
+  sb2->check(0, rsp_for(0, 0x0000000000000000ull));  // 过期数据
+  ASSERT_EQ(sb2->mismatches().size(), 1u);
+  sb2->check(1, rsp_for(0, 0));
+}
+
+#ifndef NDEBUG
+TEST(ScoreboardPathDeathTest, MixingLegacyAndAcceptOrderPathsAsserts) {
+  LinkParams p;
+  // legacy 之后调 accept-order：崩
+  EXPECT_DEATH({
+    TlScoreboard sb(p, 0x1000, 0x100);
+    sb.expect(0, put_full(0x1000, 1));
+    sb.apply(0, 0, put_full(0x1000, 1));
+  }, "mixing");
+  // accept-order 之后调 legacy check：崩
+  EXPECT_DEATH({
+    TlScoreboard sb(p, 0x1000, 0x100);
+    sb.apply(0, 0, put_full(0x1000, 1));
+    Rsp r;
+    r.txn_index = 0;
+    sb.check(r);
+  }, "mixing");
+}
+#endif

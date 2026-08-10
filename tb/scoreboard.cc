@@ -41,6 +41,10 @@ void TlScoreboard::peek(uint64_t addr, uint8_t* dst, size_t n) const {
 }
 
 void TlScoreboard::expect(size_t txn_index, const Txn& t) {
+  assert(path_ != Path::kAcceptOrder &&
+         "mixing legacy expect()/check() with the accept-order path is forbidden"
+         " (design doc §7.2)");
+  path_ = Path::kLegacy;
   pend_[txn_index] = t;
 }
 
@@ -77,10 +81,87 @@ std::string TlScoreboard::format_diff(const Txn& t, data_t exp, data_t act,
   return s;
 }
 
+data_t TlScoreboard::eval_and_apply(const Txn& t) {
+  const uint64_t lane0 = t.address & ~static_cast<uint64_t>(p_.w - 1);
+  // active_mask 有 assert 过的前提条件（size <= max_size、address 对齐）。调用方
+  // （两族的 check/apply）都在越界/被拒事务提前返回之后才走到这里。
+  const mask_t am = active_mask(p_, t.address, t.size);
+
+  if (t.opcode == OpA::ArithmeticData || t.opcode == OpA::LogicalData) {
+    // byte lane 搬运（§4.5）。ALU 的契约是操作数右对齐到 lane 0，故先把 t.data
+    // 与参考内存都右移到 lane 0，算完再左移回去比对。
+    const uint32_t off   = static_cast<uint32_t>(t.address & (p_.w - 1));
+    const uint32_t bits  = 8u * (1u << t.size);
+    // bits == 64 时 (1 << 64) 是 UB。w=8 且 size=3 是最常用的一组参数，
+    // 这不是理论风险 —— atomic_model.cc 里有同一处特判。
+    const data_t   wmask = (bits >= 64) ? ~data_t{0} : ((data_t{1} << bits) - 1);
+
+    const data_t operand = (t.data >> (8 * off)) & wmask;
+    data_t old_aligned = 0;
+    for (uint32_t i = 0; i < (1u << t.size); ++i) {
+      old_aligned |=
+          static_cast<data_t>(mem_[t.address + i - base_]) << (8 * i);
+    }
+
+    // 响应携带的必须是**旧值**（§8.2.1），返回时左移回线上位置。
+    const data_t exp = old_aligned << (8 * off);
+
+    // 写回运算结果，**只改 active lane**。注意 atomic_apply 返回的是写回值，
+    // 不是上面那个 exp。
+    const data_t nv =
+        atomic_apply(t.opcode, t.param, t.size, old_aligned, operand);
+    for (uint32_t i = 0; i < (1u << t.size); ++i) {
+      mem_[t.address + i - base_] =
+          static_cast<uint8_t>((nv >> (8 * i)) & 0xFF);
+    }
+    return exp;
+  }
+
+  if (t.opcode == OpA::Get) {
+    data_t exp = 0;
+    for (uint32_t i = 0; i < p_.w; ++i) {
+      if (am & (1u << i)) {
+        exp |= static_cast<data_t>(mem_[lane0 + i - base_]) << (8 * i);
+      }
+    }
+    return exp;
+  }
+
+  // PutFullData 写满 active lane；PutPartialData 只写 mask 与 active 的交集
+  const uint32_t wm = (t.opcode == OpA::PutFullData)
+                          ? am
+                          : (static_cast<uint32_t>(t.mask) & am);
+  for (uint32_t i = 0; i < p_.w; ++i) {
+    if (wm & (1u << i)) {
+      mem_[lane0 + i - base_] =
+          static_cast<uint8_t>((t.data >> (8 * i)) & 0xFF);
+    }
+  }
+  return 0;
+}
+
+void TlScoreboard::compare_data(const Txn& t, data_t exp, data_t act) {
+  const mask_t am = active_mask(p_, t.address, t.size);
+  data_t lane_bits = 0;
+  for (uint32_t i = 0; i < p_.w; ++i) {
+    if (am & (1u << i)) lane_bits |= static_cast<data_t>(0xFF) << (8 * i);
+  }
+  // 仅比较 active lane：inactive lane 是 don't-care（§4.5）
+  if ((act & lane_bits) != (exp & lane_bits)) {
+    mism_.push_back(format_diff(t, exp, act, am));
+  }
+}
+
 // 写副作用在 check()（即响应到达）时应用，这依赖**响应按请求顺序返回**。本轮
 // slave 保证 FIFO 返回，故成立（§6.5 允许任意乱序，但 spec 文档 §2 已把乱序划出
-// 范围）。乱序上线后需改为按 a_cycle 排序应用。
+// 范围）。乱序上线后需改为按 a_cycle 排序应用——或多 master 拓扑下直接用
+// accept-order 路径（apply/check(master_id, ...)），它的串行化点是下游 A 握手。
 void TlScoreboard::check(const Rsp& r) {
+  assert(path_ != Path::kAcceptOrder &&
+         "mixing legacy expect()/check() with the accept-order path is forbidden"
+         " (design doc §7.2)");
+  path_ = Path::kLegacy;
+
   auto it = pend_.find(r.txn_index);
   if (it == pend_.end()) {
     mism_.push_back("unknown txn_index " + std::to_string(r.txn_index) +
@@ -91,7 +172,6 @@ void TlScoreboard::check(const Rsp& r) {
   pend_.erase(it);
 
   const uint64_t nbytes = 1ull << t.size;
-  const uint64_t lane0  = t.address & ~static_cast<uint64_t>(p_.w - 1);
   const bool     ranged = in_range(t.address, nbytes);
 
   if (r.denied) {
@@ -131,73 +211,83 @@ void TlScoreboard::check(const Rsp& r) {
   //   * 内存逐字节不变（§8："they never modify the value of data"）。
   if (t.opcode == OpA::Intent) return;
 
-  // active_mask 有 assert 过的前提条件（size <= max_size、address 对齐）。放在
-  // 上面两个提前返回之后再算，这样越界或被拒的事务不必先满足这些前提——它们的
-  // 合法性本就属于 monitor 与 TlTb::push() 的职责。
-  const mask_t am = active_mask(p_, t.address, t.size);
-
-  if (t.opcode == OpA::ArithmeticData || t.opcode == OpA::LogicalData) {
-    // byte lane 搬运（§4.5）。ALU 的契约是操作数右对齐到 lane 0，故先把 t.data
-    // 与参考内存都右移到 lane 0，算完再左移回去比对。
-    const uint32_t off   = static_cast<uint32_t>(t.address & (p_.w - 1));
-    const uint32_t bits  = 8u * (1u << t.size);
-    // bits == 64 时 (1 << 64) 是 UB。w=8 且 size=3 是最常用的一组参数，
-    // 这不是理论风险 —— atomic_model.cc 里有同一处特判。
-    const data_t   wmask = (bits >= 64) ? ~data_t{0} : ((data_t{1} << bits) - 1);
-
-    const data_t operand = (t.data >> (8 * off)) & wmask;
-    data_t old_aligned = 0;
-    for (uint32_t i = 0; i < (1u << t.size); ++i) {
-      old_aligned |=
-          static_cast<data_t>(mem_[t.address + i - base_]) << (8 * i);
-    }
-
-    // 响应携带的必须是**旧值**（§8.2.1），只比对 active lane（§4.5）。
-    const data_t exp = old_aligned << (8 * off);
-    data_t lane_bits = 0;
-    for (uint32_t i = 0; i < p_.w; ++i) {
-      if (am & (1u << i)) lane_bits |= static_cast<data_t>(0xFF) << (8 * i);
-    }
-    if ((r.data & lane_bits) != (exp & lane_bits)) {
-      mism_.push_back(format_diff(t, exp, r.data, am));
-    }
-
-    // 写回运算结果，**只改 active lane**。注意 atomic_apply 返回的是写回值，
-    // 不是上面那个 exp。
-    const data_t nv =
-        atomic_apply(t.opcode, t.param, t.size, old_aligned, operand);
-    for (uint32_t i = 0; i < (1u << t.size); ++i) {
-      mem_[t.address + i - base_] =
-          static_cast<uint8_t>((nv >> (8 * i)) & 0xFF);
-    }
+  if (t.opcode == OpA::ArithmeticData || t.opcode == OpA::LogicalData ||
+      t.opcode == OpA::Get) {
+    compare_data(t, eval_and_apply(t), r.data);
     return;
   }
+  eval_and_apply(t);  // Put：只应用写副作用，无数据可比
+}
 
-  if (t.opcode == OpA::Get) {
-    data_t exp = 0, lane_bits = 0;
-    for (uint32_t i = 0; i < p_.w; ++i) {
-      if (am & (1u << i)) {
-        exp |= static_cast<data_t>(mem_[lane0 + i - base_]) << (8 * i);
-        lane_bits |= static_cast<data_t>(0xFF) << (8 * i);
-      }
-    }
-    // 仅比较 active lane：inactive lane 是 don't-care（§4.5）
-    if ((r.data & lane_bits) != (exp & lane_bits)) {
-      mism_.push_back(format_diff(t, exp, r.data, am));
-    }
+// ---- accept-order 路径（设计文档 §7）----
+
+void TlScoreboard::apply(uint32_t master_id, size_t txn_index, const Txn& t) {
+  assert(path_ != Path::kLegacy &&
+         "mixing accept-order apply()/check() with the legacy path is forbidden"
+         " (design doc §7.2)");
+  path_ = Path::kAcceptOrder;
+
+  Applied a;
+  a.t = t;
+
+  const uint64_t nbytes = 1ull << t.size;
+  const bool     ranged = in_range(t.address, nbytes);
+  // 与 legacy check() 的 narrow_atomic 例外同一套判据：本 slave 对窄 atomic
+  // 用 denied 表达"我没处理"。注意这使新路径对「slave 破例处理了窄 atomic」
+  // 报失配，而 legacy 路径会照常求值——我们的 TlSlave 永远 deny，两族在实际
+  // DUT 上行为一致；差异仅存在于假想实现。
+  const bool narrow_atomic =
+      (t.opcode == OpA::ArithmeticData || t.opcode == OpA::LogicalData) &&
+      t.size < TlSlave::kMinAtomicSize;
+
+  if (!ranged || narrow_atomic) {
+    a.expect_denied = true;  // 被拒操作不得改变内存内容（§4.4），不应用副作用
+  } else if (t.opcode == OpA::Intent) {
+    // hint 什么都不做（§8），也没有可比的数据（Table 28）
+  } else {
+    a.exp_data = eval_and_apply(t);  // 求值 + 应用写副作用，期望数据在此刻冻结
+    a.data_meaningful = (t.opcode == OpA::Get ||
+                         t.opcode == OpA::ArithmeticData ||
+                         t.opcode == OpA::LogicalData);
+  }
+  applied_[mm_key(master_id, txn_index)] = a;
+}
+
+void TlScoreboard::check(uint32_t master_id, const Rsp& r) {
+  assert(path_ != Path::kLegacy &&
+         "mixing accept-order apply()/check() with the legacy path is forbidden"
+         " (design doc §7.2)");
+  path_ = Path::kAcceptOrder;
+
+  const uint64_t k = mm_key(master_id, r.txn_index);
+  auto it = applied_.find(k);
+  if (it == applied_.end()) {
+    mism_.push_back("unknown (master_id=" + std::to_string(master_id) +
+                    ", txn_index=" + std::to_string(r.txn_index) +
+                    ") (never registered via apply())");
     return;
   }
+  const Applied a = it->second;
+  applied_.erase(it);
 
-  // PutFullData 写满 active lane；PutPartialData 只写 mask 与 active 的交集
-  const uint32_t wm = (t.opcode == OpA::PutFullData)
-                          ? am
-                          : (static_cast<uint32_t>(t.mask) & am);
-  for (uint32_t i = 0; i < p_.w; ++i) {
-    if (wm & (1u << i)) {
-      mem_[lane0 + i - base_] =
-          static_cast<uint8_t>((t.data >> (8 * i)) & 0xFF);
+  if (r.denied) {
+    if (!a.expect_denied) {
+      mism_.push_back("txn (master " + std::to_string(master_id) + ", index " +
+                      std::to_string(r.txn_index) + ") was denied but addr=" +
+                      hex(a.t.address) +
+                      " was within range and processable at apply time");
     }
+    return;  // §4.4：被拒操作不得改变内存内容；数据也不比对
   }
+  if (a.expect_denied) {
+    mism_.push_back("txn (master " + std::to_string(master_id) + ", index " +
+                    std::to_string(r.txn_index) + ") addr=" + hex(a.t.address) +
+                    " should have been denied (out of range or narrow atomic)"
+                    " but the response claims it was processed");
+    return;
+  }
+  if (!a.data_meaningful) return;  // Put / Intent：无数据可比
+  compare_data(a.t, a.exp_data, r.data);
 }
 
 }  // namespace tl
