@@ -60,7 +60,29 @@ void TlStubXbar::tick() {
     if (!inj.drop_d) d_q_.push_back(*D.sig);
   }
 
-  // ---- 3. 上游 A 接收（组合侧：master 已 tick，*a_valid 是本周期值）----
+  // ---- 3. 下游 A 发送（寄存转发：T 接受、T+1 present）----
+  // 顺序是 load-bearing：本步必须在「上游 A 接收」**之前**，否则当拍接受的
+  // beat 当拍就 present 下游，退化成组合转发——延迟形状少一拍，latency_n = 0
+  // 时默认行为会违反 XBAR_LATENCY_MIN，合法透传就不再合法。
+  if (!a_presenting_ && !a_q_.empty()) {
+    const UpBeat b = a_q_.front();
+    a_q_.pop_front();
+    ChanA s = b.sig;
+    // 错误公式：link 位多移一位。注意 link == 0 时退化成正确值，
+    // 负向用例必须用 link >= 1。
+    s.source = inj.bad_source_map
+                   ? ((b.link << (up_.o + 1)) | b.sig.source)
+                   : map_source(b.link, b.sig.source);
+    if (inj.tamper_a_payload) {
+      s.data    ^= 0xDEADBEEFCAFEBABEull;
+      s.address ^= 0x100;  // 保持 8 字节对齐，不连带触发 A_ADDR_ALIGN
+    }
+    A.sig   = s;
+    A.valid = true;
+    a_presenting_ = true;
+  }
+
+  // ---- 4. 上游 A 接收（组合侧：master 已 tick，*a_valid 是本周期值）----
   // 固定优先级 link 0 -> N-1，本周期至多接受一条（下游是单通道）。
   bool accepted = false;
   for (uint32_t i = 0; i < n_; ++i) {
@@ -87,25 +109,6 @@ void TlStubXbar::tick() {
       a_q_.push_back({i, sig});
       if (inj.duplicate_a) a_q_.push_back({i, sig});  // -> XBAR_A_NO_INVENT
     }
-  }
-
-  // ---- 4. 下游 A 发送（寄存转发：T 接受、T+1 present）----
-  if (!a_presenting_ && !a_q_.empty()) {
-    const UpBeat b = a_q_.front();
-    a_q_.pop_front();
-    ChanA s = b.sig;
-    // 错误公式：link 位多移一位。注意 link == 0 时退化成正确值，
-    // 负向用例必须用 link >= 1。
-    s.source = inj.bad_source_map
-                   ? ((b.link << (up_.o + 1)) | b.sig.source)
-                   : map_source(b.link, b.sig.source);
-    if (inj.tamper_a_payload) {
-      s.data    ^= 0xDEADBEEFCAFEBABEull;
-      s.address ^= 0x100;  // 保持 8 字节对齐，不连带触发 A_ADDR_ALIGN
-    }
-    A.sig   = s;
-    A.valid = true;
-    a_presenting_ = true;
   }
 
   // ---- 5. 上游 D 发送 ----
