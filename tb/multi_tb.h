@@ -117,6 +117,11 @@ class StubXbarTb : public ::testing::Test {
   size_t nxviol() const { return chk_->violations().size(); }
   std::string report() const;
 
+  // 与 MultiMasterTb 同构：跨 link 紧凑图（每周期一行），单条 link 的完整信号图
+  // 用 waveform(link_id)，link_id == m_.size() 时给下游 link。
+  std::string waveform() const;
+  std::string waveform(uint32_t link_id) const;
+
   void TearDown() override;
 
   LinkParams up_, down_;
@@ -129,6 +134,9 @@ class StubXbarTb : public ::testing::Test {
 
   bool     expect_violations_ = false;
   uint64_t cycle_ = 0;
+
+  std::deque<std::string> wave_lines_;
+  void snap_wave();
 };
 
 // N stub master + 真 xbar + stub slave + (N+1) monitor + checker。
@@ -151,6 +159,10 @@ class RealXbarStubTb : public ::testing::Test {
   size_t nxviol() const { return chk_->violations().size(); }
   std::string report() const;
 
+  // 同 StubXbarTb：link_id == m_.size() 时给下游 link。
+  std::string waveform() const;
+  std::string waveform(uint32_t link_id) const;
+
   void TearDown() override;
 
   LinkParams up_, down_;
@@ -163,6 +175,9 @@ class RealXbarStubTb : public ::testing::Test {
 
   bool     expect_violations_ = false;
   uint64_t cycle_ = 0;
+
+  std::deque<std::string> wave_lines_;
+  void snap_wave();
 };
 
 }  // namespace tl

@@ -23,6 +23,39 @@ uint32_t ceil_log2_local(uint32_t v) {
 
 std::string dec(uint64_t v) { return std::to_string(v); }
 
+// 跨 link 紧凑图的单行快照。三个 fixture 的 master/xbar/slave 是真/stub 的不同
+// 组合（类型各异），但这四个端口的名字一致，用模板收敛成一份实现——同一个格式
+// 抄三遍，日后必然各自漂移。
+template <class Masters, class Xbar, class Slave>
+std::string wave_line(uint64_t cycle, const Masters& ms, Xbar& xbar, Slave& sl) {
+  std::string line = "  " + dec(cycle) + "  ";
+  const uint32_t n = static_cast<uint32_t>(ms.size());
+  for (uint32_t i = 0; i < n; ++i) {
+    char col[64];
+    std::snprintf(col, sizeof col, "L%u:%d%d/%d%d ", i,
+                  ms[i]->A.valid ? 1 : 0, xbar.up_a(i).ready ? 1 : 0,
+                  xbar.up_d(i).valid ? 1 : 0, ms[i]->D.ready ? 1 : 0);
+    line += col;
+    if (ms[i]->A.valid) line += "a" + dec(ms[i]->A.sig.source) + " ";
+    if (xbar.up_d(i).valid) line += "d" + dec(xbar.up_d(i).sig.source) + " ";
+  }
+  char col[96];
+  std::snprintf(col, sizeof col, "| dn:%d%d/%d%d ", xbar.A.valid ? 1 : 0,
+                sl.A.ready ? 1 : 0, sl.D.valid ? 1 : 0, xbar.D.ready ? 1 : 0);
+  line += col;
+  if (xbar.A.valid) line += "a" + dec(xbar.A.sig.source) + " ";
+  if (sl.D.valid) line += "d" + dec(sl.D.sig.source) + " ";
+  return line;
+}
+
+void push_wave(std::deque<std::string>& q, const std::string& line) {
+  if (q.size() >= TlMonitor::kWaveDepth) q.pop_front();
+  q.push_back(line);
+}
+
+const char* kWaveHeader =
+    "--- 跨 link 紧凑图（L{i}:a_valid a_ready/d_valid d_ready）---\n";
+
 }  // namespace
 
 // ===================================================================
@@ -176,30 +209,11 @@ void MultiMasterTb::poke(uint64_t addr, const uint8_t* src, size_t n) {
 void MultiMasterTb::snap_wave() {
   // 紧凑图：每周期一行，每条 link 的 a/d valid/ready + 下游一组。
   // N+1 份完整 33 行波形直接拼起来会把真正有用的几行埋掉（设计文档 §8.2）。
-  std::string line = "  " + dec(cycle_) + "  ";
-  for (uint32_t i = 0; i < cfg_.n_masters; ++i) {
-    char col[64];
-    std::snprintf(col, sizeof col, "L%u:%d%d/%d%d ", i,
-                  masters_[i]->A.valid ? 1 : 0, xbar_->up_a(i).ready ? 1 : 0,
-                  xbar_->up_d(i).valid ? 1 : 0, masters_[i]->D.ready ? 1 : 0);
-    line += col;
-    if (masters_[i]->A.valid) line += "a" + dec(masters_[i]->A.sig.source) + " ";
-    if (xbar_->up_d(i).valid) line += "d" + dec(xbar_->up_d(i).sig.source) + " ";
-  }
-  char col[96];
-  std::snprintf(col, sizeof col, "| dn:%d%d/%d%d ",
-                xbar_->A.valid ? 1 : 0, slave_->A.ready ? 1 : 0,
-                slave_->D.valid ? 1 : 0, xbar_->D.ready ? 1 : 0);
-  line += col;
-  if (xbar_->A.valid) line += "a" + dec(xbar_->A.sig.source) + " ";
-  if (slave_->D.valid) line += "d" + dec(slave_->D.sig.source) + " ";
-
-  if (wave_lines_.size() >= TlMonitor::kWaveDepth) wave_lines_.pop_front();
-  wave_lines_.push_back(line);
+  push_wave(wave_lines_, wave_line(cycle_, masters_, *xbar_, *slave_));
 }
 
 std::string MultiMasterTb::waveform() const {
-  std::string s = "--- 跨 link 紧凑图（L{i}:a_valid a_ready/d_valid d_ready）---\n";
+  std::string s = kWaveHeader;
   for (const auto& l : wave_lines_) s += l + "\n";
   return s;
 }
@@ -328,6 +342,7 @@ void StubXbarTb::build(uint32_t n_masters, const LinkParams& up,
   }
   chk_->attach_down(xbar_->A, s_->D);
 
+  wave_lines_.clear();
   cycle_ = 0;
 }
 
@@ -339,8 +354,25 @@ void StubXbarTb::run(uint64_t cycles) {
     for (auto& mon : mon_up_) mon->sample(cycle_);
     mon_dn_->sample(cycle_);
     chk_->sample(cycle_);
+    snap_wave();
     ++cycle_;
   }
+}
+
+void StubXbarTb::snap_wave() {
+  push_wave(wave_lines_, wave_line(cycle_, m_, *xbar_, *s_));
+}
+
+std::string StubXbarTb::waveform() const {
+  std::string s = kWaveHeader;
+  for (const auto& l : wave_lines_) s += l + "\n";
+  return s;
+}
+
+std::string StubXbarTb::waveform(uint32_t link_id) const {
+  if (link_id == m_.size()) return mon_dn_->waveform();
+  assert(link_id < m_.size());
+  return mon_up_[link_id]->waveform();
 }
 
 void StubXbarTb::drive_a(uint32_t link, const ChanA& sig, bool valid) {
@@ -402,6 +434,9 @@ void StubXbarTb::TearDown() {
     EXPECT_TRUE(mon_dn_->violations().empty()) << report();
     EXPECT_TRUE(chk_->violations().empty()) << report();
   }
+  if (!m_.empty() && ::testing::Test::HasFailure()) {
+    std::cout << "\n" << waveform();
+  }
 }
 
 // ===================================================================
@@ -448,6 +483,7 @@ void RealXbarStubTb::build(uint32_t n_masters, const LinkParams& up,
   }
   chk_->attach_down(xbar_->A, s_->D);
 
+  wave_lines_.clear();
   cycle_ = 0;
 }
 
@@ -459,8 +495,25 @@ void RealXbarStubTb::run(uint64_t cycles) {
     for (auto& mon : mon_up_) mon->sample(cycle_);
     mon_dn_->sample(cycle_);
     chk_->sample(cycle_);
+    snap_wave();
     ++cycle_;
   }
+}
+
+void RealXbarStubTb::snap_wave() {
+  push_wave(wave_lines_, wave_line(cycle_, m_, *xbar_, *s_));
+}
+
+std::string RealXbarStubTb::waveform() const {
+  std::string s = kWaveHeader;
+  for (const auto& l : wave_lines_) s += l + "\n";
+  return s;
+}
+
+std::string RealXbarStubTb::waveform(uint32_t link_id) const {
+  if (link_id == m_.size()) return mon_dn_->waveform();
+  assert(link_id < m_.size());
+  return mon_up_[link_id]->waveform();
 }
 
 void RealXbarStubTb::drive_a(uint32_t link, const ChanA& sig, bool valid) {
@@ -502,6 +555,20 @@ std::string RealXbarStubTb::report() const {
     s += "  cycle " + dec(v.cycle) + ": " + v.rule + "\n";
     if (!v.detail.empty()) s += "      " + v.detail + "\n";
   }
+  // monitor violations 同样列出（同 StubXbarTb::report）：真 xbar 违反的可能是
+  // 单 link 的协议规则而非 xbar 专属规则，只报 checker 会漏掉一半线索。
+  s += "MONITOR VIOLATIONS:";
+  for (uint32_t i = 0; i < mon_up_.size(); ++i) {
+    for (const Violation& v : mon_up_[i]->violations()) {
+      s += "\n  [L" + dec(i) + "] cycle " + dec(v.cycle) + ": " + v.rule;
+      if (!v.detail.empty()) s += "\n      " + v.detail;
+    }
+  }
+  for (const Violation& v : mon_dn_->violations()) {
+    s += "\n  [dn] cycle " + dec(v.cycle) + ": " + v.rule;
+    if (!v.detail.empty()) s += "\n      " + v.detail;
+  }
+  s += "\n";
   return s;
 }
 
@@ -512,6 +579,9 @@ void RealXbarStubTb::TearDown() {
     }
     EXPECT_TRUE(mon_dn_->violations().empty()) << report();
     EXPECT_TRUE(chk_->violations().empty()) << report();
+  }
+  if (!m_.empty() && ::testing::Test::HasFailure()) {
+    std::cout << "\n" << waveform();
   }
 }
 
