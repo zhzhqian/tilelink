@@ -1113,14 +1113,20 @@ Expected: 第一条 **约 240 份**（Task 5 交付后实测多 fixture 侧是 8
 
 - [ ] **Step 5: 核对不污染仓库根**
 
+这一步要验的是「产物不落到仓库根」。注意**必须带 `TL_WAVE=all`**：`TbSelfTest.*` 13 条
+全绿，默认策略下一个文件都不写，那样这条检查什么也没验到。
+
 ```bash
-rm -rf build/wave && ./build/tl_tests --gtest_filter='TbSelfTest.*' > /dev/null 2>&1
+rm -rf build/wave && TL_WAVE=all ./build/tl_tests --gtest_filter='TbSelfTest.*' > /dev/null 2>&1
 git status --porcelain | grep -i wave ; echo "^ 应无输出（仓库里不该出现 wave 产物）"
-ls build/wave/ | head -3
+find . -name 'wave_*.txt' -not -path './build*' ; echo "^ 应无输出（只许落在构建目录）"
+ls build/wave/ | wc -l
 ```
 
-（判据只 grep `wave`，不要用 `grep -v '^ M'`——那会打印出既有的未跟踪 `?? .vscode/`，
-读起来像失败。）
+Expected: 前两条无输出；第三条 13（`TbSelfTest` 全部导出）。
+
+（`git status` 判据只 grep `wave`，不要用 `grep -v '^ M'`——那会打印出既有的未跟踪
+`?? .vscode/`，读起来像失败。）
 
 Expected: `git status` 无新增未跟踪项;产物落在 `build/wave/`
 
