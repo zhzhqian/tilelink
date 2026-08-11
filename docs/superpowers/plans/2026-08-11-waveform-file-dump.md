@@ -1142,11 +1142,13 @@ git commit -m "feat(tb): 4 个单 link fixture 接入波形落盘"
 ### Task 7: CLAUDE.md 同步 + 双构建终验
 
 **Files:**
-- Modify: `CLAUDE.md`（「构建与测试」小节）
+- Modify: `CLAUDE.md`（「构建与测试」小节，以及「失败报告是刻意设计的」小节）
 
 - [ ] **Step 1: 在 `CLAUDE.md` 的构建命令块之后追加一段**
 
-```markdown
+（下面用四个反引号包裹，因为内容里含三反引号的 bash 块；插入 `CLAUDE.md` 时只取内层内容。）
+
+````markdown
 ### 波形落盘
 
 失败时的波形除了打在终端（尾部 32 拍），还会**按全量周期历史**写进
@@ -1159,13 +1161,22 @@ TL_WAVE=off ctest          # 一份不写（也跳过字符串组装与落盘，
 TL_WAVE_DIR=/tmp/w ctest   # 改落盘目录
 ```
 
-文件分两类段：跨 link 紧凑图（一行一拍，定位「第几拍开始不对」）与每条 link 的完整
-信号图（opcode / addr / source 全在）。定位 cycle-accurate 问题时**先读这两段再动手改
-代码**。两次运行的文件可以直接 `diff` —— 定位回归比读 GUI 波形快得多。
+**段的构成随 fixture 而异，别拿多 master 的形态去套单 link 的：**
+
+| 来源 | 段 |
+|---|---|
+| 3 个 multi fixture（`MultiMasterTb` / `StubXbarTb` / `RealXbarStubTb`） | 跨 link 紧凑图（一行一拍，定位「第几拍开始不对」）+ 每条 link 的完整信号图 + 下游那份 |
+| 4 个单 link fixture（`TlTb` / `StubTb` / `RealMasterStubSlaveTb` / `StubMasterRealSlaveTb`） | 只有一段 `完整信号图`。单 link 下紧凑图是它的真子集，加了只是噪音 |
+
+`TL_WAVE=all` 全跑约 240 份，不是 423 份——423 条里有 183 条根本不经过这 7 个 fixture
+（`MonitorTest` 56、`ScoreboardTest` 25、`StubSlaveTest` 15 等直接测组件），没有周期数据
+可转储。别去找那 183 个「丢失」的文件。
+
+定位 cycle-accurate 问题时**先读这些段再动手改代码**。两次运行的文件可以直接 `diff`
+—— 定位回归比读 GUI 波形快得多。
 
 落盘目录跟着 `CMAKE_BINARY_DIR`，所以 `build/wave/` 与 `build-asan/wave/` 天然分开，
-sanitizer 那轮的波形不会被普通构建覆盖。`TL_WAVE=all` 下 400 余次落盘会让 `ctest`
-明显变慢，这是显式开关下的预期代价。
+sanitizer 那轮的波形不会被普通构建覆盖。
 
 注意 `off` 跳过的是**组装与落盘**，不是**累积**——波形数据照样每周期存进内存
 （`TlMonitor::sample()` / `snap_wave()` 都在 `tick()` 里，早于任何策略判断）。
@@ -1179,34 +1190,64 @@ sanitizer 那轮的波形不会被普通构建覆盖。`TL_WAVE=all` 下 400 余
 **产物不会自动清理，「文件存在」不等于「这条用例失败了」。** 文件只按测试名覆盖，
 所以昨天失败留下的 `wave_Foo.Bar.txt` 在 `Foo.Bar` 变绿之后照样躺在那里。要判断本次
 哪些用例失败，先 `rm -rf <构建目录>/wave` 再跑，否则 `ls | wc -l` 数的是历史累积。
-```
+````
 
-同时把该文件中「32 周期环形波形缓冲（`waveform()`）」这处描述改为「32 周期终端波形 +
-全量落盘（`waveform()` / `waveform_full()`）」。
+同时改 `CLAUDE.md` 里另外三处：
+
+1. 「32 周期环形波形缓冲（`waveform()`）」→「32 周期终端波形 + 全量落盘
+   （`waveform()` / `waveform_full()`）」。
+2. 「失败报告是刻意设计的」那一节里的「失败时转储 ASCII 波形」——补一句指向上面新增的
+   「波形落盘」小节。那一节正是告诉人「先读报告再改代码」的地方，却只提终端。
+3. **修掉 sanitizer 命令的致命缺陷。** 现有文档写的是
+   `(cd build-asan && ctest)`，**看不到 sanitizer 报告** —— `ctest` 不带
+   `--output-on-failure` 会把测试输出整个吞掉。改成：
+
+```bash
+cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j \
+  && (cd build-asan && ctest --output-on-failure)
+```
 
 - [ ] **Step 2: 双构建终验**
 
 ```bash
 cmake --build build --target check 2>&1 | tail -3
-cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'
-ctest 2>&1 | grep 'Failed' | grep -cvE 'Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure'
-cd .. && cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j 2>&1 | tail -3
-cd build-asan && ctest 2>&1 | grep -E 'tests passed|tests failed'
-ctest 2>&1 | grep -ciE 'AddressSanitizer|runtime error'
-ls build-asan/wave/ | wc -l
+(cd build && ctest 2>&1 | grep -E 'tests passed|tests failed')
+(cd build && ctest 2>&1 | grep 'Failed' | grep -cvE 'Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure')
+cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j 2>&1 | tail -3
+(cd build-asan && ctest --output-on-failure 2>&1 | grep -E 'tests passed|tests failed')
+(cd build-asan && ctest --output-on-failure 2>&1 | grep -ciE 'ERROR: AddressSanitizer|runtime error')
 ```
 
-Expected: 两个构建都是 **367 绿 + 56 红，总 423**;非预期红 0;sanitizer 报告 0 条;
-`build-asan/wave/` 与 `build/wave/` 各自有产物
+Expected: 两个构建都是 **367 绿 + 56 红，总 423**；非预期红 0；**sanitizer 报告 0 条**。
+
+**`--output-on-failure` 不是可选的。** 不带它，那条 grep 恒为 0，门禁结构上不可能看见
+任何 sanitizer 报告——本轮就靠它抓到了一个真实的 heap-buffer-overflow
+（`test_multi_backpressure.cc` 的 `run_until_captured` 越界读 `want[l]`），而在错误的判据下
+它已经静默存在了好几轮。判据也要 grep `ERROR: AddressSanitizer` 而非裸
+`AddressSanitizer`，后者会被 ASan 自己的无害说明行匹配到。
+
+- [ ] **Step 3: 单 link 侧的落盘必须单独验**
+
+默认策略下只有 56 条红会写文件，而它们**全部**来自 multi fixture —— 也就是说 Task 6
+接的 4 个单 link fixture 在上面那道门禁里一次都没被执行到。补这一条：
+
+```bash
+rm -rf build/wave && TL_WAVE=all ./build/tl_tests >/dev/null 2>&1; ls build/wave/ | wc -l
+ls build/wave/ | grep -c 'TbSelfTest\|StubTbSelfTest'
+head -3 "$(ls build/wave/wave_TbSelfTest.* | head -1)"
+```
+
+Expected: 约 **240** 份；第二条 > 0（单 link 侧确实产出了）；第三条显示
+`# TbSelfTest.xxx` 且其下只有一个 `=== 完整信号图 ===` 段。
 
 总数推导（起始 407）：Task 1 +4、Task 2 +6、Task 3 +4、Task 4 +1、Task 5 +1 = 423。红始终是 56——
 本计划一条 DUT 代码都不碰，红的数量**必须**全程不变，任何变动都是回归。
 
-- [ ] **Step 3: Commit**
+- [ ] **Step 4: Commit**
 
 ```bash
 git add CLAUDE.md
-git commit -m "docs: CLAUDE.md 补波形落盘（TL_WAVE / TL_WAVE_DIR）"
+git commit -m "docs: CLAUDE.md 补波形落盘，并修 sanitizer 门禁缺少 --output-on-failure"
 ```
 
 ---
