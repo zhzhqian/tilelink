@@ -1058,13 +1058,17 @@ include 区加 `#include "wave_log.h"`。`TlTb::TearDown()` 里那段
   if (mon_ && ::testing::Test::HasFailure()) {
 ```
 
-所在的 if 块之后追加：
+所在的 if 块**之后**追加一个**独立**的 if：
 
 ```cpp
   if (mon_ && wave_should_write(::testing::Test::HasFailure())) {
     dump_wave({{"完整信号图", mon_->waveform_full()}});
   }
 ```
+
+**必须是第二个 if，不能折进上面那个 `if (mon_ && HasFailure())`。** 这不是风格取舍：
+`TL_WAVE=all` 的整个用途是给**通过**的用例也导出波形当 diff 基线，而那个 if 的条件里有
+`HasFailure()`，折进去就等于把 `all` 悄悄废掉。四个 fixture 都是同理。
 
 - [ ] **Step 2: 改 `tb/stub_tb.cc` 的三处**
 
@@ -1094,15 +1098,29 @@ rm -rf build/wave && TL_WAVE=all ./build/tl_tests > /dev/null 2>&1 ; ls build/wa
 rm -rf build/wave && TL_WAVE=off ./build/tl_tests > /dev/null 2>&1 ; ls build/wave/ 2>&1 | head -1
 ```
 
-Expected: 第一条数百份 —— **不要对精确数字下断言**：只有走 7 个 fixture 之一的测试才有周期数据，`WaveLogTest` / `WavePolicyTest` / `WaveWriteTest` 这 13 条不经过 fixture，故不产文件。第二条 > 0（确认通过的用例也能导出，这是 `TL_WAVE=all` 存在的理由）。第三条 `No such file or directory`
+Expected: 第一条 **约 240 份**（Task 5 交付后实测多 fixture 侧是 87 份，本 Task 再加上单 link 侧的约 153 份）。**不要因为它远小于 423 就去找「丢失」的文件** —— 423 条里有 **183 条根本不经过这 7 个 fixture**，它们直接测组件、各自继承裸 `::testing::Test`，没有周期数据可转储：
+
+| 不产文件的主要来源 | 条数 |
+|---|---|
+| `MonitorTest`（直接测 `TlMonitor`） | 56 |
+| `ScoreboardTest` | 25 |
+| `StubSlaveTest` | 15 |
+| `ReadyGen` / `AtomicModelTest` / `StubMasterTest` / `OpInfoTest` / `TypesTest` / `Port` / `ActiveMask` | 60 |
+| `WaveLogTest` / `WavePolicyTest` / `WaveWriteTest` | 14 |
+| 死亡测试与零散 | 13 |
+
+第二条 > 0（确认通过的用例也能导出，这是 `TL_WAVE=all` 存在的理由）。第三条 `No such file or directory`
 
 - [ ] **Step 5: 核对不污染仓库根**
 
 ```bash
 rm -rf build/wave && ./build/tl_tests --gtest_filter='TbSelfTest.*' > /dev/null 2>&1
-git status --porcelain | grep -v '^ M' ; echo "^ 应无 wave/ 之类的未跟踪产物"
+git status --porcelain | grep -i wave ; echo "^ 应无输出（仓库里不该出现 wave 产物）"
 ls build/wave/ | head -3
 ```
+
+（判据只 grep `wave`，不要用 `grep -v '^ M'`——那会打印出既有的未跟踪 `?? .vscode/`，
+读起来像失败。）
 
 Expected: `git status` 无新增未跟踪项;产物落在 `build/wave/`
 
