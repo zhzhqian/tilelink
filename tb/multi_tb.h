@@ -21,6 +21,7 @@
 #include "tl/slave.h"
 #include "tl/types.h"
 #include "tl/xbar.h"
+#include "wave_log.h"
 #include "xbar_checker.h"
 
 namespace tl {
@@ -93,7 +94,7 @@ class MultiMasterTb : public ::testing::Test {
   bool     expect_violations_ = false;
   uint64_t cycle_ = 0;
 
-  std::deque<std::string> wave_lines_;  // 紧凑图环形缓冲（<= kWaveTail 行）
+  WaveLog wave_;
   void snap_wave();
 };
 
@@ -135,7 +136,7 @@ class StubXbarTb : public ::testing::Test {
   bool     expect_violations_ = false;
   uint64_t cycle_ = 0;
 
-  std::deque<std::string> wave_lines_;
+  WaveLog wave_;
   void snap_wave();
 };
 
@@ -176,7 +177,7 @@ class RealXbarStubTb : public ::testing::Test {
   bool     expect_violations_ = false;
   uint64_t cycle_ = 0;
 
-  std::deque<std::string> wave_lines_;
+  WaveLog wave_;
   void snap_wave();
 };
 

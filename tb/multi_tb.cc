@@ -48,13 +48,28 @@ std::string wave_line(uint64_t cycle, const Masters& ms, Xbar& xbar, Slave& sl) 
   return line;
 }
 
-void push_wave(std::deque<std::string>& q, const std::string& line) {
-  if (q.size() >= TlMonitor::kWaveTail) q.pop_front();
-  q.push_back(line);
-}
-
 const char* kWaveHeader =
     "--- 跨 link 紧凑图（L{i}:a_valid a_ready/d_valid d_ready）---\n";
+
+// 段标题用的纯标题。**不要**改 kWaveHeader 去拼这一行——那个字面量里
+// `d_ready）---` 之间没有空格，重新拼装极易多写一个，而终端输出必须与改动前
+// 逐字节一致（完成判据第 2 条，且是人工核对）。两个常量，零风险。
+const char* kWaveTitle = "跨 link 紧凑图";
+
+// 3 个 multi fixture 的段构成完全相同，收敛成一份：紧凑图看全局定位到「第几拍开始
+// 不对」，再按 link 翻完整信号图看 opcode / addr / source。段序先全局后细节。
+template <class Monitors>
+std::vector<WaveSection> multi_sections(const WaveLog& compact,
+                                        const Monitors& mon_up,
+                                        const TlMonitor& mon_dn) {
+  std::vector<WaveSection> secs{{kWaveTitle, compact.all()}};
+  const uint32_t n = static_cast<uint32_t>(mon_up.size());
+  for (uint32_t i = 0; i < n; ++i) {
+    secs.push_back({"L" + dec(i) + " 完整信号图", mon_up[i]->waveform_full()});
+  }
+  secs.push_back({"dn 完整信号图", mon_dn.waveform_full()});
+  return secs;
+}
 
 }  // namespace
 
@@ -119,7 +134,7 @@ void MultiMasterTb::build(const MultiTbConfig& cfg) {
     next_idx_.push_back(0);
     checked_.push_back(0);
   }
-  wave_lines_.clear();
+  wave_.clear();
   cycle_ = 0;
 }
 
@@ -209,13 +224,11 @@ void MultiMasterTb::poke(uint64_t addr, const uint8_t* src, size_t n) {
 void MultiMasterTb::snap_wave() {
   // 紧凑图：每周期一行，每条 link 的 a/d valid/ready + 下游一组。
   // N+1 份完整 33 行波形直接拼起来会把真正有用的几行埋掉（设计文档 §8.2）。
-  push_wave(wave_lines_, wave_line(cycle_, masters_, *xbar_, *slave_));
+  wave_.push(wave_line(cycle_, masters_, *xbar_, *slave_));
 }
 
 std::string MultiMasterTb::waveform() const {
-  std::string s = kWaveHeader;
-  for (const auto& l : wave_lines_) s += l + "\n";
-  return s;
+  return std::string(kWaveHeader) + wave_.tail(TlMonitor::kWaveTail);
 }
 
 std::string MultiMasterTb::waveform(uint32_t link_id) const {
@@ -299,6 +312,15 @@ void MultiMasterTb::TearDown() {
   if (::testing::Test::HasFailure()) {
     std::cout << "\n" << waveform();
   }
+  // 守卫必须是 mon_dn_ 而不是 !masters_.empty()：*mon_dn_ 是这里真正被解引用的
+  // 指针，build() 之前它是空 unique_ptr，而实参在调用前就会求值。上面那行终端转储
+  // 不带守卫只是因为 waveform() 不碰任何指针，纯属巧合。两条会撞上来的路径：
+  // TL_WAVE=all 让 wave_should_write(false) 对**每个**测试为真，于是任何跳过
+  // build() 的测试都会段错误；默认策略下，在 build() **之前**就失败的测试会在
+  // TearDown 里段错误，把刚失败那个测试的报告一起毁掉。
+  if (mon_dn_ && wave_should_write(::testing::Test::HasFailure())) {
+    dump_wave(multi_sections(wave_, mon_up_, *mon_dn_));
+  }
 }
 
 // ===================================================================
@@ -342,7 +364,7 @@ void StubXbarTb::build(uint32_t n_masters, const LinkParams& up,
   }
   chk_->attach_down(xbar_->A, s_->D);
 
-  wave_lines_.clear();
+  wave_.clear();
   cycle_ = 0;
 }
 
@@ -360,13 +382,11 @@ void StubXbarTb::run(uint64_t cycles) {
 }
 
 void StubXbarTb::snap_wave() {
-  push_wave(wave_lines_, wave_line(cycle_, m_, *xbar_, *s_));
+  wave_.push(wave_line(cycle_, m_, *xbar_, *s_));
 }
 
 std::string StubXbarTb::waveform() const {
-  std::string s = kWaveHeader;
-  for (const auto& l : wave_lines_) s += l + "\n";
-  return s;
+  return std::string(kWaveHeader) + wave_.tail(TlMonitor::kWaveTail);
 }
 
 std::string StubXbarTb::waveform(uint32_t link_id) const {
@@ -437,6 +457,10 @@ void StubXbarTb::TearDown() {
   if (!m_.empty() && ::testing::Test::HasFailure()) {
     std::cout << "\n" << waveform();
   }
+  // 这里沿用终端转储那条的 !m_.empty()：m_ 与两组 monitor 都在 build() 里填。
+  if (!m_.empty() && wave_should_write(::testing::Test::HasFailure())) {
+    dump_wave(multi_sections(wave_, mon_up_, *mon_dn_));
+  }
 }
 
 // ===================================================================
@@ -483,7 +507,7 @@ void RealXbarStubTb::build(uint32_t n_masters, const LinkParams& up,
   }
   chk_->attach_down(xbar_->A, s_->D);
 
-  wave_lines_.clear();
+  wave_.clear();
   cycle_ = 0;
 }
 
@@ -501,13 +525,11 @@ void RealXbarStubTb::run(uint64_t cycles) {
 }
 
 void RealXbarStubTb::snap_wave() {
-  push_wave(wave_lines_, wave_line(cycle_, m_, *xbar_, *s_));
+  wave_.push(wave_line(cycle_, m_, *xbar_, *s_));
 }
 
 std::string RealXbarStubTb::waveform() const {
-  std::string s = kWaveHeader;
-  for (const auto& l : wave_lines_) s += l + "\n";
-  return s;
+  return std::string(kWaveHeader) + wave_.tail(TlMonitor::kWaveTail);
 }
 
 std::string RealXbarStubTb::waveform(uint32_t link_id) const {
@@ -582,6 +604,10 @@ void RealXbarStubTb::TearDown() {
   }
   if (!m_.empty() && ::testing::Test::HasFailure()) {
     std::cout << "\n" << waveform();
+  }
+  // 同 StubXbarTb::TearDown：m_ 与两组 monitor 同在 build() 里填。
+  if (!m_.empty() && wave_should_write(::testing::Test::HasFailure())) {
+    dump_wave(multi_sections(wave_, mon_up_, *mon_dn_));
   }
 }
 
