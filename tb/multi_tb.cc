@@ -58,10 +58,10 @@ const char* kWaveTitle = "跨 link 紧凑图";
 
 // 3 个 multi fixture 的段构成完全相同，收敛成一份：紧凑图看全局定位到「第几拍开始
 // 不对」，再按 link 翻完整信号图看 opcode / addr / source。段序先全局后细节。
-template <class Monitors>
-std::vector<WaveSection> multi_sections(const WaveLog& compact,
-                                        const Monitors& mon_up,
-                                        const TlMonitor& mon_dn) {
+std::vector<WaveSection> multi_sections(
+    const WaveLog& compact,
+    const std::vector<std::unique_ptr<TlMonitor>>& mon_up,
+    const TlMonitor& mon_dn) {
   std::vector<WaveSection> secs{{kWaveTitle, compact.all()}};
   const uint32_t n = static_cast<uint32_t>(mon_up.size());
   for (uint32_t i = 0; i < n; ++i) {
@@ -223,7 +223,8 @@ void MultiMasterTb::poke(uint64_t addr, const uint8_t* src, size_t n) {
 
 void MultiMasterTb::snap_wave() {
   // 紧凑图：每周期一行，每条 link 的 a/d valid/ready + 下游一组。
-  // N+1 份完整 33 行波形直接拼起来会把真正有用的几行埋掉（设计文档 §8.2）。
+  // N+1 份完整 33 行波形直接拼起来会把真正有用的几行埋掉（设计文档 §8.2）——
+  // 这只约束**终端**；文件那一路刻意拼全量，见 multi_sections。
   wave_.push(wave_line(cycle_, masters_, *xbar_, *slave_));
 }
 
@@ -457,8 +458,9 @@ void StubXbarTb::TearDown() {
   if (!m_.empty() && ::testing::Test::HasFailure()) {
     std::cout << "\n" << waveform();
   }
-  // 这里沿用终端转储那条的 !m_.empty()：m_ 与两组 monitor 都在 build() 里填。
-  if (!m_.empty() && wave_should_write(::testing::Test::HasFailure())) {
+  // 守卫用 mon_dn_ 而不是 !m_.empty()：*mon_dn_ 是这里真正被解引用的那个指针，
+  // 按它判直接成立；m_ 只是代理，还得额外论证它与 monitor 在 build() 里的先后。
+  if (mon_dn_ && wave_should_write(::testing::Test::HasFailure())) {
     dump_wave(multi_sections(wave_, mon_up_, *mon_dn_));
   }
 }
@@ -605,8 +607,8 @@ void RealXbarStubTb::TearDown() {
   if (!m_.empty() && ::testing::Test::HasFailure()) {
     std::cout << "\n" << waveform();
   }
-  // 同 StubXbarTb::TearDown：m_ 与两组 monitor 同在 build() 里填。
-  if (!m_.empty() && wave_should_write(::testing::Test::HasFailure())) {
+  // 同 StubXbarTb::TearDown：守卫按真正被解引用的 mon_dn_ 判，三个 fixture 一致。
+  if (mon_dn_ && wave_should_write(::testing::Test::HasFailure())) {
     dump_wave(multi_sections(wave_, mon_up_, *mon_dn_));
   }
 }

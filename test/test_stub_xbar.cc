@@ -175,4 +175,9 @@ TEST_F(StubXbarTest, TerminalWaveformStaysBounded) {
   size_t lines = 0;
   for (char c : w) if (c == '\n') ++lines;
   EXPECT_EQ(lines, TlMonitor::kWaveTail + 1);  // 表头 1 行 + 尾部 32 行
+
+  // 与「终端有界」配对的另一半：wave_ 自身必须是全量。只测终端行数的话，有人
+  // 在 snap_wave() 或 WaveLog 里重新加一个 32 上限，这条测试照样绿，而文件那
+  // 一路会静默丢掉历史——单 link 侧早有 WaveformFullRetainsEveryCycle 守这个。
+  EXPECT_EQ(wave_.size(), 100u);
 }
