@@ -936,10 +936,19 @@ std::string RealXbarStubTb::waveform() const {
   if (::testing::Test::HasFailure()) {
     std::cout << "\n" << waveform();
   }
-  if (wave_should_write(::testing::Test::HasFailure())) {
+  if (!masters_.empty() && wave_should_write(::testing::Test::HasFailure())) {
     dump_wave(multi_sections(wave_, mon_up_, *mon_dn_));
   }
 ```
+
+**`!masters_.empty()` 不是照抄兄弟 fixture 的样板，它是必需的。** `mon_dn_` 在 `build()`
+跑之前是空 `unique_ptr`，而 `*mon_dn_` 是作为实参求值的。上面那句终端 dump 没有守卫是
+因为 `waveform()` 一个指针都不碰——纯属巧合，新增这行就把这个巧合破坏了。两条会踩中的路径：
+
+- `TL_WAVE=all` 让 `wave_should_write(false)` 对**每个** `MultiMasterTb` 用例都为真，
+  于是第一个不调 `build()` 的未来用例直接段错误——而 Task 6 Step 4 跑的正是这个命令；
+- 默认策略下，任何在 `build()` **之前**就失败的用例会在 `TearDown` 里段错误，
+  **连带把刚刚那条失败的报告一起吃掉**。
 
 `StubXbarTb::TearDown()` 与 `RealXbarStubTb::TearDown()` 末尾的
 
@@ -1099,6 +1108,10 @@ sanitizer 那轮的波形不会被普通构建覆盖。`TL_WAVE=all` 下 400 余
 后果不对称：`TL_WAVE=OFF` 拼错了无害（你会拿到不想要的文件，一眼看得见）；
 `TL_WAVE=ALL` 拼错了则在全绿那一跑**静默什么都不给**——没有文件、没有诊断，
 而通过的测试本来也不打印任何东西。拿基线时先 `ls <构建目录>/wave/ | wc -l` 确认。
+
+**产物不会自动清理，「文件存在」不等于「这条用例失败了」。** 文件只按测试名覆盖，
+所以昨天失败留下的 `wave_Foo.Bar.txt` 在 `Foo.Bar` 变绿之后照样躺在那里。要判断本次
+哪些用例失败，先 `rm -rf <构建目录>/wave` 再跑，否则 `ls | wc -l` 数的是历史累积。
 ```
 
 同时把该文件中「32 周期环形波形缓冲（`waveform()`）」这处描述改为「32 周期终端波形 +
