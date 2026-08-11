@@ -34,6 +34,9 @@ class WaveLog {
 };
 
 // 波形文件的一个段：标题 + 正文。
+//
+// title / body 同型相邻，位置初始化写反不会有编译期诊断（会静默把整块正文当标题
+// 输出）。新增字段一律追加到末尾——同 WatchdogLimits / ReadyPattern / Rsp 的约定。
 struct WaveSection {
   std::string title;
   std::string body;
@@ -56,5 +59,21 @@ WavePolicy wave_policy();
 // 调用方应当先问这个函数、为真才组装 sections：TL_WAVE=off 下几百拍的 snprintf
 // 一次都不该跑。
 bool wave_should_write(bool failed);
+
+// 写 <dir>/wave_<Suite>.<Test>.txt，返回写入路径；空串 = 没写。三种情况会没写：
+// 策略是 Off、全部 body 为空、目录或文件创建失败（后者会 ADD_FAILURE——报告基础
+// 设施自己坏了应当响亮）。
+//
+// dir 默认编译期注入的 TL_WAVE_DIR_DEFAULT（= ${CMAKE_BINARY_DIR}/wave），
+// TL_WAVE_DIR 环境变量可覆盖。
+//
+// **只能在 TearDown() 里调用。** 测试名取自 gtest 的 current_test_info()，而 fixture
+// 析构函数里那个指针已经是 null——挪进析构函数会静默拿到空文件名。本函数用 assert
+// 守这个前提，而不是静默退化。
+std::string wave_write(const std::vector<WaveSection>& sections);
+
+// wave_write + 终端回显路径。fixture 用这个，不要直接用 wave_write：
+// **终端必须回显路径**，否则文件写了也没人知道在哪，整个功能等于没做。
+void dump_wave(const std::vector<WaveSection>& sections);
 
 }  // namespace tl

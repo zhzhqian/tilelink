@@ -105,6 +105,12 @@ if(TL_TB_SRCS)
   add_library(tltb ${TL_TB_SRCS})
   target_include_directories(tltb PUBLIC include tb)
   target_link_libraries(tltb PUBLIC tl ${TL_GTEST})
+  # 波形落盘目录。用编译期注入而非相对路径：cwd 随调用方式漂移（ctest 在 build/，
+  # 而 ./build/tl_tests 在仓库根，后者会拉出一个未被 .gitignore 覆盖的 wave/）。
+  # 注入还顺带让 build/ 与 build-asan/ 的波形自动分开——否则后跑的覆盖前面的，
+  # 而 sanitizer 下的失败恰恰最值得留波形。TL_WAVE_DIR 可覆盖。
+  target_compile_definitions(tltb PRIVATE
+    TL_WAVE_DIR_DEFAULT="${CMAKE_BINARY_DIR}/wave")
 else()
   add_library(tltb INTERFACE)
   target_include_directories(tltb INTERFACE include tb)

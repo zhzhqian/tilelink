@@ -1,6 +1,12 @@
 #include "wave_log.h"
 
+#include <gtest/gtest.h>
+
+#include <cassert>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
 
 namespace tl {
 
@@ -32,6 +38,77 @@ bool wave_should_write(bool failed) {
     case WavePolicy::FailureOnly: return failed;
   }
   return failed;  // 不可达；-Wswitch 已覆盖全部枚举，这行只为闭合返回路径
+}
+
+namespace {
+
+// 文件名净化。gtest 的参数化测试名含 '/'，本项目目前没有参数化测试，但不值得赌。
+std::string sanitize(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+    out += ok ? c : '_';
+  }
+  return out;
+}
+
+std::string wave_dir() {
+  if (const char* env = std::getenv("TL_WAVE_DIR")) {
+    if (*env != '\0') return env;
+  }
+  return TL_WAVE_DIR_DEFAULT;
+}
+
+}  // namespace
+
+std::string wave_write(const std::vector<WaveSection>& sections) {
+  // off 时直接短路。调用方本应先问 wave_should_write()——那是为了跳过昂贵的字符串
+  // 组装，仍然要做——但那个不变量分散在 7 个 fixture 的 TearDown 里，漏包一个不会
+  // 有任何报错，唯一的守卫是一条人工 shell 检查。这里再兜一道，让「off 一份不写」
+  // 成为本函数的结构性保证而不是调用约定。
+  if (wave_policy() == WavePolicy::Off) return {};
+
+  const ::testing::TestInfo* info =
+      ::testing::UnitTest::GetInstance()->current_test_info();
+  // 见头注：只能从 TearDown() 调。fixture 析构函数里这个指针是 null，静默退化会
+  // 产出一堆名为 wave_. 的文件，那种失败模式远比 abort 难查。
+  assert(info != nullptr &&
+         "wave_write() called outside a running test; call it from TearDown()");
+
+  size_t total = 0;
+  for (const WaveSection& s : sections) total += s.body.size();
+  if (total == 0) return {};  // 没跑过周期：不产生空文件
+
+  const std::string dir = wave_dir();
+  std::error_code   ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) {
+    ADD_FAILURE() << "无法创建波形目录 " << dir << ": " << ec.message();
+    return {};
+  }
+
+  const std::string name =
+      sanitize(std::string(info->test_suite_name()) + "." + info->name());
+  const std::string path = dir + "/wave_" + name + ".txt";
+  std::ofstream     f(path, std::ios::trunc);
+  if (!f) {
+    ADD_FAILURE() << "无法写波形文件 " << path;
+    return {};
+  }
+
+  f << "# " << info->test_suite_name() << "." << info->name() << "\n\n";
+  for (const WaveSection& s : sections) {
+    if (s.body.empty()) continue;  // 不留孤零零的标题
+    f << "=== " << s.title << " ===\n" << s.body << "\n";
+  }
+  return path;
+}
+
+void dump_wave(const std::vector<WaveSection>& sections) {
+  const std::string p = wave_write(sections);
+  if (!p.empty()) std::cout << "波形已保存: " << p << "\n";
 }
 
 }  // namespace tl

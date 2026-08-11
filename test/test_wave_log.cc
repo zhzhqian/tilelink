@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "wave_log.h"
@@ -45,8 +47,13 @@ TEST(WaveLogTest, ClearResetsToEmpty) {
   EXPECT_EQ(w.all(), "");
 }
 
+namespace {
+
 // setenv 会污染后续测试：残留的 TL_WAVE=all 会让后面 400 个测试全写文件。用 RAII
 // 在析构里恢复原值，包括「原本未设置」这种情况。
+//
+// 放匿名 namespace：tl_tests 把全部 test/*.cc 链成一个二进制，EnvGuard 这个名字太好
+// 猜，将来另一个 TU 定义同名文件作用域类就是 ODR 违规（ill-formed NDR，可能静默出错）。
 class EnvGuard {
  public:
   EnvGuard(const char* name, const char* value) : name_(name) {
@@ -62,19 +69,24 @@ class EnvGuard {
   }
   ~EnvGuard() {
     if (had_) {
-      ::setenv(name_, old_.c_str(), 1);
+      ::setenv(name_.c_str(), old_.c_str(), 1);
     } else {
-      ::unsetenv(name_);
+      ::unsetenv(name_.c_str());
     }
   }
   EnvGuard(const EnvGuard&) = delete;
   EnvGuard& operator=(const EnvGuard&) = delete;
 
  private:
-  const char* name_;
+  // 存拷贝而非 const char*：析构里要解引用，EnvGuard g(s.c_str(), ...) 会变成作用域
+  // 退出时的 heap-use-after-free，而 ASan 把这种报告指到析构函数里格外难查。
+  // value 不需要拷贝——setenv 当场就复制了。
+  std::string name_;
   bool        had_ = false;
   std::string old_;
 };
+
+}  // namespace
 
 TEST(WavePolicyTest, UnsetMeansFailureOnly) {
   EnvGuard g("TL_WAVE", nullptr);
@@ -118,4 +130,84 @@ TEST(WavePolicyTest, PolicyIsNotCachedAcrossChanges) {
   }
   EnvGuard g("TL_WAVE", "all");
   EXPECT_EQ(wave_policy(), WavePolicy::All);
+}
+
+namespace {
+
+// 读整个文件。测试专用小工具。
+std::string slurp(const std::string& path) {
+  std::ifstream f(path);
+  return std::string(std::istreambuf_iterator<char>(f),
+                     std::istreambuf_iterator<char>());
+}
+
+// 每条落盘测试用自己的临时目录，互不干扰，析构时清理。
+class TempWaveDir {
+ public:
+  explicit TempWaveDir(const char* tag)
+      : dir_((std::filesystem::temp_directory_path() /
+              ("tl_wave_test_" + std::string(tag))).string()),
+        guard_("TL_WAVE_DIR", dir_.c_str()) {
+    std::filesystem::remove_all(dir_);
+  }
+  ~TempWaveDir() { std::filesystem::remove_all(dir_); }
+  const std::string& dir() const { return dir_; }
+
+ private:
+  std::string dir_;
+  EnvGuard    guard_;
+};
+
+}  // namespace
+
+TEST(WaveWriteTest, WritesSectionsAndReturnsPath) {
+  TempWaveDir tmp("write");
+  EnvGuard    pol("TL_WAVE", "all");
+
+  const std::string p = wave_write({{"紧凑图", "  0  L0:10/00\n"},
+                                    {"L0 完整信号图", "cycle a_val\n"}});
+  ASSERT_FALSE(p.empty());
+  EXPECT_TRUE(std::filesystem::exists(p));
+  // 文件名带 suite 与 test 名，便于在几百份产物里定位
+  EXPECT_NE(p.find("WaveWriteTest"), std::string::npos);
+  EXPECT_NE(p.find("WritesSectionsAndReturnsPath"), std::string::npos);
+
+  const std::string body = slurp(p);
+  EXPECT_NE(body.find("=== 紧凑图 ==="), std::string::npos);
+  EXPECT_NE(body.find("=== L0 完整信号图 ==="), std::string::npos);
+  EXPECT_NE(body.find("L0:10/00"), std::string::npos);
+}
+
+// 一份都没跑过周期时不该产生空文件——几百个空文件会把真正有内容的埋掉。
+TEST(WaveWriteTest, AllEmptyBodiesWritesNothing) {
+  TempWaveDir tmp("empty");
+  EnvGuard    pol("TL_WAVE", "all");
+
+  EXPECT_EQ(wave_write({{"紧凑图", ""}}), "");
+  EXPECT_EQ(wave_write({}), "");
+  EXPECT_FALSE(std::filesystem::exists(tmp.dir()));
+}
+
+// 空 body 的段被跳过，不留下一个孤零零的标题。
+TEST(WaveWriteTest, EmptySectionsAreSkipped) {
+  TempWaveDir tmp("skip");
+  EnvGuard    pol("TL_WAVE", "all");
+
+  const std::string p = wave_write({{"有内容", "x\n"}, {"没内容", ""}});
+  ASSERT_FALSE(p.empty());
+  const std::string body = slurp(p);
+  EXPECT_NE(body.find("=== 有内容 ==="), std::string::npos);
+  EXPECT_EQ(body.find("=== 没内容 ==="), std::string::npos);
+}
+
+// off 下一份都不写。这一条把「off 不产文件」从 7 处 fixture 调用点的约定变成
+// wave_write 自己的保证——将来谁漏包一个 if (wave_should_write(...))，off 不会
+// 静默失效。同时它让上面三条里的 EnvGuard pol("TL_WAVE","all") 变成真正起作用的
+// setup（否则那几行是死代码，还会让人误以为 wave_write 本来就不看策略）。
+TEST(WaveWriteTest, OffPolicyWritesNothing) {
+  TempWaveDir tmp("off");
+  EnvGuard    pol("TL_WAVE", "off");
+
+  EXPECT_EQ(wave_write({{"有内容", "x\n"}}), "");
+  EXPECT_FALSE(std::filesystem::exists(tmp.dir()));
 }
