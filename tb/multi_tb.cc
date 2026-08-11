@@ -54,7 +54,11 @@ const char* kWaveHeader =
 // 段标题用的纯标题。**不要**改 kWaveHeader 去拼这一行——那个字面量里
 // `d_ready）---` 之间没有空格，重新拼装极易多写一个，而终端输出必须与改动前
 // 逐字节一致（完成判据第 2 条，且是人工核对）。两个常量，零风险。
-const char* kWaveTitle = "跨 link 紧凑图";
+// 图例必须带在标题里：文件是给人事后翻阅、diff、贴进 issue 的那份产物，是**最**
+// 需要自解释的。终端那份的图例在 kWaveHeader 里，文件段只有标题这一行可用；不带
+// 图例的话读者看到 `L0:01/01 | dn:01/01` 无从知道哪一位是 valid 哪一位是 ready。
+const char* kWaveTitle =
+    "跨 link 紧凑图（L{i}:a_valid a_ready/d_valid d_ready）";
 
 // 3 个 multi fixture 的段构成完全相同，收敛成一份：紧凑图看全局定位到「第几拍开始
 // 不对」，再按 link 翻完整信号图看 opcode / addr / source。段序先全局后细节。
