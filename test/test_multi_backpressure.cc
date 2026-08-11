@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cassert>
 #include <cstring>
 #include <vector>
 
@@ -43,7 +44,13 @@ class XbarBackpressureTest : public RealXbarStubTb {
   }
 
   // 跑直到每个 link 的 captured 数达标或超预算。
+  //
+  // want 必须给满每条 link 一个期望值：下面按 l < m_.size() 索引它。少给一个不会
+  // 有编译期诊断，只会越界读——普通构建照常报绿，只有 ASan 才看得见（曾经如此：
+  // XbarIdleAfterBackpressureDrains 传了 {1} 而 build() 默认 2 条 link）。
   bool run_until_captured(const std::vector<size_t>& want, uint64_t budget) {
+    assert(want.size() == m_.size() &&
+           "run_until_captured: want 必须每条 link 一个元素");
     for (uint64_t i = 0; i < budget; ++i) {
       bool done = true;
       for (uint32_t l = 0; l < m_.size(); ++l) {
@@ -180,7 +187,7 @@ TEST_F(XbarBackpressureTest, XbarIdleAfterBackpressureDrains) {
   m_[0]->set_d_ready_pattern(
       ReadyPattern{ReadyPattern::EveryK, 3, 1, 50, /*offset=*/1});
   present_until_accepted(0, mk_get(up_, 0x1000, 1));
-  ASSERT_TRUE(run_until_captured({1}, 500));
+  ASSERT_TRUE(run_until_captured({1, 0}, 500));  // link 1 不发请求，期望 0
   run(8);  // 给 xbar 排空的余量
   EXPECT_TRUE(xbar_->idle());
   EXPECT_FALSE(xbar_->A.valid);
