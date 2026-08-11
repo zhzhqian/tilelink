@@ -55,13 +55,55 @@ cmake -S . -B build -DTL_SANITIZE=ON      # ASan + UBSan（端口层持互指裸
 - `-Wall -Wextra -Wpedantic -Wconversion` 只加在本项目 target 上（不用 `add_compile_options`，那会重新打开
   googletest 刻意关掉的警告）。`-Wconversion` 在这里很值钱：`mask_t` 是 `uint8_t`、`size` 是 log2 值、地址 64 位。
 
+### 波形落盘
+
+失败时的波形除了打在终端（尾部 32 拍），还会**按全量周期历史**写进
+`<构建目录>/wave/wave_<Suite>.<Test>.txt`。终端会回显路径。
+
+```bash
+ctest                      # 默认：只写失败的用例
+TL_WAVE=all ctest          # 全写 —— 拿通过的用例当 diff 基线时用
+TL_WAVE=off ctest          # 一份不写（也跳过字符串组装与落盘，省时间）
+TL_WAVE_DIR=/tmp/w ctest   # 改落盘目录
+```
+
+**段的构成随 fixture 而异，别拿多 master 的形态去套单 link 的：**
+
+| 来源 | 段 |
+|---|---|
+| 3 个 multi fixture（`MultiMasterTb` / `StubXbarTb` / `RealXbarStubTb`） | 跨 link 紧凑图（一行一拍，定位「第几拍开始不对」）+ 每条 link 的完整信号图 + 下游那份 |
+| 4 个单 link fixture（`TlTb` / `StubTb` / `RealMasterStubSlaveTb` / `StubMasterRealSlaveTb`） | 只有一段 `完整信号图`。单 link 下紧凑图是它的真子集，加了只是噪音 |
+
+`TL_WAVE=all` 全跑约 240 份，不是 423 份——423 条里有 183 条根本不经过这 7 个 fixture
+（`MonitorTest` 56、`ScoreboardTest` 25、`StubSlaveTest` 15 等直接测组件），没有周期数据
+可转储。别去找那 183 个「丢失」的文件。
+
+定位 cycle-accurate 问题时**先读这些段再动手改代码**。两次运行的文件可以直接 `diff`
+—— 定位回归比读 GUI 波形快得多。
+
+落盘目录跟着 `CMAKE_BINARY_DIR`，所以 `build/wave/` 与 `build-asan/wave/` 天然分开，
+sanitizer 那轮的波形不会被普通构建覆盖。
+
+注意 `off` 跳过的是**组装与落盘**，不是**累积**——波形数据照样每周期存进内存
+（`TlMonitor::sample()` / `snap_wave()` 都在 `tick()` 里，早于任何策略判断）。
+它不是内存逃生阀。
+
+**值只认小写精确匹配**，写错的值一律退化成默认行为（只写失败的）。两个方向的
+后果不对称：`TL_WAVE=OFF` 拼错了无害（你会拿到不想要的文件，一眼看得见）；
+`TL_WAVE=ALL` 拼错了则在全绿那一跑**静默什么都不给**——没有文件、没有诊断，
+而通过的测试本来也不打印任何东西。拿基线时先 `ls <构建目录>/wave/ | wc -l` 确认。
+
+**产物不会自动清理，「文件存在」不等于「这条用例失败了」。** 文件只按测试名覆盖，
+所以昨天失败留下的 `wave_Foo.Bar.txt` 在 `Foo.Bar` 变绿之后照样躺在那里。要判断本次
+哪些用例失败，先 `rm -rf <构建目录>/wave` 再跑，否则 `ls | wc -l` 数的是历史累积。
+
 ### 当前状态
 
 **多 master + crossbar 轮：testbench 与用例已交付，`TlXbar` 的 DUT 待实现。
-基线是 351 绿 + 56 红（总 407）。**
+基线是 367 绿 + 56 红（总 423）。**
 
 ```bash
-cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 截至 2026-08-10：351/407
+cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 截至 2026-08-11：367/423
 ctest 2>&1 | grep 'Failed' | grep -cvE 'Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure'  # 期望 0
 ```
 
@@ -69,7 +111,7 @@ ctest 2>&1 | grep 'Failed' | grep -cvE 'Xbar|MultiMaster|MultiTiming|MultiFairne
 前缀**（gtest suite 名），即 `test/test_multi_*.cc` 的全部用例。红的形态是
 `run_until_idle` 超预算 + 死锁报告 + `XBAR_A_STALL` 噪音——这是 TDD 的预期状态。
 开发者按 `include/tl/xbar.h` 的 12 条实现义务填完 `src/xbar.cc` 后，基线改回
-「全绿 407/407，任何一条红都是回归」。
+「全绿 423/423，任何一条红都是回归」。
 
 历史判据不要再用：TL-UH 期间的 `grep -vE 'Atomic|Hint'`（292 绿 + 24 红）已结束。
 
@@ -87,7 +129,8 @@ TL-UH 那轮的规格与实施记录见 `docs/superpowers/specs/2026-08-05-tl-uh
 普通构建照常报绿的 bug（denied 请求越界访存、空 queue 上 `front()`/`pop()` 取到垃圾 Txn）：
 
 ```bash
-cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j && (cd build-asan && ctest)
+cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j \
+  && (cd build-asan && ctest --output-on-failure)
 ```
 
 `.vscode/tasks.json` 里那条「仅非 DUT（应 163/163）」的排除清单**已经过期**，别当基线用；
@@ -145,7 +188,7 @@ cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j && (cd 
 
 - **`tb/monitor.{h,cc}` `TlMonitor`** —— 常驻协议 checker，20 条不变式，每条对应 `namespace tl::rule` 里一个
   具名常量（规则文本以稳定短 id 开头，便于测试精确比对）。违规记入 `violations()`，不在内部 `ADD_FAILURE`。
-  同时维护 32 周期环形波形缓冲（`waveform()`）与三个前进性看门狗（`WatchdogLimits`：`d_stall_limit`、
+  同时维护 32 周期终端波形 + 全量落盘（`waveform()` / `waveform_full()`）与三个前进性看门狗（`WatchdogLimits`：`d_stall_limit`、
   `outstanding_limit`、`a_stall_limit`）。
   两条结构性规则（同周期 `ready`→`valid` 组合路径、payload 在 `ready` 拉低同周期改变）**无法采样观测**，由
   tick 契约保证，monitor 不假装覆盖。另有一条**故意不检测**：`valid` 保持性——TileLink 的 `valid` 可撤回
@@ -175,6 +218,10 @@ cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j && (cd 
 违规自带 spec 出处、失败时转储 ASCII 波形、scoreboard 按字节 diff 并标出 active lane（避免把 don't-care lane
 的差异当 bug）、`run_until_idle` 超预算时打印在途事务表与两侧 valid/ready。定位 cycle-accurate 问题时**先读这些
 输出再动手改代码**，而不是加 printf。
+
+终端里那份 ASCII 波形只有尾部 32 拍——**全量周期历史另有落盘**，在
+`<构建目录>/wave/wave_<Suite>.<Test>.txt`，见上面「[波形落盘](#波形落盘)」。跑几百拍才失败的
+用例，终端那 32 拍往往全是空闲态，必须去读文件。
 
 ## 本仓库的约定与陷阱
 
