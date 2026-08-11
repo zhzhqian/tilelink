@@ -804,7 +804,7 @@ template <class Monitors>
 std::vector<WaveSection> multi_sections(const WaveLog& compact,
                                         const Monitors& mon_up,
                                         const TlMonitor& mon_dn) {
-  std::vector<WaveSection> secs{{std::string(kWaveHeader), compact.all()}};
+  std::vector<WaveSection> secs{{kWaveTitle, compact.all()}};
   const uint32_t n = static_cast<uint32_t>(mon_up.size());
   for (uint32_t i = 0; i < n; ++i) {
     secs.push_back({"L" + dec(i) + " 完整信号图", mon_up[i]->waveform_full()});
@@ -814,10 +814,13 @@ std::vector<WaveSection> multi_sections(const WaveLog& compact,
 }
 ```
 
-`kWaveHeader` 目前是带前后缀的一整行说明；把它的定义改成纯标题，让它同时能当段标题用：
+**`kWaveHeader` 原样保留，不要改它**，另加一个纯标题常量给段用。在 `kWaveHeader` 定义之后追加：
 
 ```cpp
-const char* kWaveHeader = "跨 link 紧凑图（L{i}:a_valid a_ready/d_valid d_ready）";
+// 段标题用的纯标题。**不要**改 kWaveHeader 去拼这一行——那个字面量里
+// `d_ready）---` 之间没有空格，重新拼装极易多写一个，而终端输出必须与改动前
+// 逐字节一致（完成判据第 2 条，且是人工核对）。两个常量，零风险。
+const char* kWaveTitle = "跨 link 紧凑图";
 ```
 
 - [ ] **Step 3: 改三个 fixture 的 `snap_wave` 与 `waveform()`**
@@ -846,24 +849,25 @@ void RealXbarStubTb::snap_wave() {
 
 ```cpp
 std::string MultiMasterTb::waveform() const {
-  std::string s = std::string("--- ") + kWaveHeader + " ---\n";
-  return s + wave_.tail(TlMonitor::kWaveTail);
+  return std::string(kWaveHeader) + wave_.tail(TlMonitor::kWaveTail);
 }
 ```
 
 ```cpp
 std::string StubXbarTb::waveform() const {
-  std::string s = std::string("--- ") + kWaveHeader + " ---\n";
-  return s + wave_.tail(TlMonitor::kWaveTail);
+  return std::string(kWaveHeader) + wave_.tail(TlMonitor::kWaveTail);
 }
 ```
 
 ```cpp
 std::string RealXbarStubTb::waveform() const {
-  std::string s = std::string("--- ") + kWaveHeader + " ---\n";
-  return s + wave_.tail(TlMonitor::kWaveTail);
+  return std::string(kWaveHeader) + wave_.tail(TlMonitor::kWaveTail);
 }
 ```
+
+`kWaveHeader` 自带结尾 `\n`、`tail()` 每行自带 `\n`，故拼接结果与改动前的
+`std::string s = kWaveHeader; for (auto& l : wave_lines_) s += l + "\n";` **逐字节相同**。
+这是完成判据第 2 条要求的。
 
 带参版 `waveform(uint32_t link_id)` **三处都不改**：它仍转发 `mon_up_[i]->waveform()` / `mon_dn_->waveform()`（尾部 32 拍），是手动调用看单 link 用的。
 
@@ -1028,7 +1032,7 @@ git commit -m "feat(tb): 4 个单 link fixture 接入波形落盘"
 ```bash
 ctest                      # 默认：只写失败的用例
 TL_WAVE=all ctest          # 全写 —— 拿通过的用例当 diff 基线时用
-TL_WAVE=off ctest          # 一份不写（也跳过字符串组装，省时间）
+TL_WAVE=off ctest          # 一份不写（也跳过字符串组装与落盘，省时间）
 TL_WAVE_DIR=/tmp/w ctest   # 改落盘目录
 ```
 
@@ -1039,6 +1043,10 @@ TL_WAVE_DIR=/tmp/w ctest   # 改落盘目录
 落盘目录跟着 `CMAKE_BINARY_DIR`，所以 `build/wave/` 与 `build-asan/wave/` 天然分开，
 sanitizer 那轮的波形不会被普通构建覆盖。`TL_WAVE=all` 下 400 余次落盘会让 `ctest`
 明显变慢，这是显式开关下的预期代价。
+
+注意 `off` 跳过的是**组装与落盘**，不是**累积**——波形数据照样每周期存进内存
+（`TlMonitor::sample()` / `snap_wave()` 都在 `tick()` 里，早于任何策略判断）。
+它不是内存逃生阀。
 ```
 
 同时把该文件中「32 周期环形波形缓冲（`waveform()`）」这处描述改为「32 周期终端波形 +

@@ -260,6 +260,12 @@ if (wave_should_write(::testing::Test::HasFailure())) {
 前两档可忽略。第三档目前不存在——**哪天真出现十万拍量级的长压力测试，这里就是内存热点**，
 那时再引入上限。现在不做：为不存在的用例加旋钮违反项目既有原则。
 
+**`TL_WAVE=off` 不是这个边界的逃生阀。** 它跳过的是**组装与落盘**（`waveform_full()` 里
+每 beat 一次 snprintf、以及文件 IO），不跳过**累积**：`TlMonitor::sample()` 每周期
+`push_back` 一个 `Beat`、`snap_wave()` 每周期调 `wave_line()`，两者都在 `tick()` 里，
+远早于任何 `wave_should_write()` 被问到。真撞上内存边界时要加的是累积侧的上限，
+不是把 `off` 拧上——但同样，等真出现了再加。
+
 **磁盘**：`TL_WAVE=all` 下 407 次落盘会让 `ctest` 变慢。显式开关下的预期代价，不优化，
 但在 CLAUDE.md 注明。
 
