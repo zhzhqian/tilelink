@@ -206,7 +206,7 @@ void TlTb::TearDown() {
   // 一个触发了三条断言的用例会刷出上百行，真正有用的那几行反而被埋掉。
   // 三个 report_() 因此都不再内嵌波形。
   if (mon_ && ::testing::Test::HasFailure()) {
-    std::cout << "\n--- 最近 " << TlMonitor::kWaveDepth << " 个周期 ---\n"
+    std::cout << "\n--- 最近 " << TlMonitor::kWaveTail << " 个周期 ---\n"
               << mon_->waveform();
   }
 }

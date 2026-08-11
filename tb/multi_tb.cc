@@ -49,7 +49,7 @@ std::string wave_line(uint64_t cycle, const Masters& ms, Xbar& xbar, Slave& sl) 
 }
 
 void push_wave(std::deque<std::string>& q, const std::string& line) {
-  if (q.size() >= TlMonitor::kWaveDepth) q.pop_front();
+  if (q.size() >= TlMonitor::kWaveTail) q.pop_front();
   q.push_back(line);
 }
 

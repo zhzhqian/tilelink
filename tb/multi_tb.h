@@ -93,7 +93,7 @@ class MultiMasterTb : public ::testing::Test {
   bool     expect_violations_ = false;
   uint64_t cycle_ = 0;
 
-  std::deque<std::string> wave_lines_;  // 紧凑图环形缓冲（<= kWaveDepth 行）
+  std::deque<std::string> wave_lines_;  // 紧凑图环形缓冲（<= kWaveTail 行）
   void snap_wave();
 };
 

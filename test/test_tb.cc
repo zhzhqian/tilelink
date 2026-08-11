@@ -54,10 +54,24 @@ TEST_F(TbSelfTest, WaveformIsRecordedAndBounded) {
   run(100);
   const std::string w = mon_->waveform();
   EXPECT_NE(w.find("cycle"), std::string::npos);
-  // 环形缓冲只保留最近 kWaveDepth 个周期：行数 = 表头 1 行 + 32 行
+  // 终端转储只打尾部 kWaveTail 拍：行数 = 表头 1 行 + 32 行。
+  // 注意 wave_ 本身保留**全量**（供 waveform_full() 落盘），kWaveTail 只约束
+  // 终端输出的长度——这两件事在 2026-08-11 那轮被拆开了。
   size_t lines = 0;
   for (char c : w) if (c == '\n') ++lines;
-  EXPECT_EQ(lines, TlMonitor::kWaveDepth + 1);
+  EXPECT_EQ(lines, TlMonitor::kWaveTail + 1);
+}
+
+// 与上一条配对：文件用的 waveform_full() 必须给出全部 100 拍，一拍不少。
+// 两条一起钉住「终端输出没变」与「文件是全量」两个契约——谁把环形逻辑改回去，
+// 这条立刻红。
+TEST_F(TbSelfTest, WaveformFullRetainsEveryCycle) {
+  build(LinkParams{}, /*latency_n=*/0, /*depth=*/1);
+  run(100);
+  const std::string w = mon_->waveform_full();
+  size_t lines = 0;
+  for (char c : w) if (c == '\n') ++lines;
+  EXPECT_EQ(lines, 100u + 1u);  // 表头 1 行 + 100 拍
 }
 
 TEST_F(TbSelfTest, WaveformColumnsAlignAcrossValidAndInvalidRows) {

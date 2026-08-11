@@ -224,14 +224,8 @@ void TlMonitor::sample(uint64_t cycle) {
   have_last_cycle_ = true;
   last_cycle_      = cycle;
 
-  const Beat b{cycle,   a_->valid, *a_->ready, d_->valid, *d_->ready,
-               a_->sig, d_->sig};
-  if (wave_.size() < kWaveDepth) {
-    wave_.push_back(b);
-  } else {
-    wave_[wave_head_] = b;
-    wave_head_ = (wave_head_ + 1) % kWaveDepth;
-  }
+  wave_.push_back(Beat{cycle,   a_->valid, *a_->ready, d_->valid, *d_->ready,
+                       a_->sig, d_->sig});
 
   // 顺序是 load-bearing：A 必须先于 D 检查。
   //  - 零延迟 slave（§4.2）在同一周期 fire A 与 D，先 A 才能把请求登记进在途表
@@ -316,6 +310,12 @@ void TlMonitor::sample(uint64_t cycle) {
 }
 
 std::string TlMonitor::waveform() const {
+  return waveform_range(wave_.size() > kWaveTail ? wave_.size() - kWaveTail : 0);
+}
+
+std::string TlMonitor::waveform_full() const { return waveform_range(0); }
+
+std::string TlMonitor::waveform_range(size_t begin) const {
   // 名字来自 kAInfo / kDInfo，不再在此处硬编码第二份。
   //
   // 这里的 `& 7` 是**正确**的：它只防止越界索引，一个不可表示的 opcode 显示成
@@ -344,8 +344,8 @@ std::string TlMonitor::waveform() const {
       "cycle  a_val a_rdy a_op     a_prm a_src a_addr     a_size a_mask "
       "a_data             | "
       "d_val d_rdy d_op    d_src d_size d_den d_cor d_data\n";
-  for (size_t k = 0; k < wave_.size(); ++k) {
-    const Beat& b = wave_[(wave_head_ + k) % wave_.size()];
+  for (size_t k = begin; k < wave_.size(); ++k) {
+    const Beat& b = wave_[k];
     char line[256];
     if (b.a_valid) {
       std::snprintf(line, sizeof line,

@@ -146,7 +146,7 @@ void StubTb::TearDown() {
 // 本用例只要失败过就补一份周期轨迹，且只补一次。理由同 TlTb::TearDown：
   // 波形有 33 行，若让 report() 内嵌，一个串了两次 report() 的用例会打两份。
   if (mon_ && ::testing::Test::HasFailure()) {
-    std::cout << "\n--- 最近 " << TlMonitor::kWaveDepth << " 个周期 ---\n"
+    std::cout << "\n--- 最近 " << TlMonitor::kWaveTail << " 个周期 ---\n"
               << mon_->waveform();
   }
 }
@@ -212,7 +212,7 @@ void RealMasterStubSlaveTb::TearDown() {
 // 本用例只要失败过就补一份周期轨迹，且只补一次。理由同 TlTb::TearDown：
   // 波形有 33 行，若让 report() 内嵌，一个串了两次 report() 的用例会打两份。
   if (mon_ && ::testing::Test::HasFailure()) {
-    std::cout << "\n--- 最近 " << TlMonitor::kWaveDepth << " 个周期 ---\n"
+    std::cout << "\n--- 最近 " << TlMonitor::kWaveTail << " 个周期 ---\n"
               << mon_->waveform();
   }
 }
@@ -272,7 +272,7 @@ void StubMasterRealSlaveTb::TearDown() {
 // 本用例只要失败过就补一份周期轨迹，且只补一次。理由同 TlTb::TearDown：
   // 波形有 33 行，若让 report() 内嵌，一个串了两次 report() 的用例会打两份。
   if (mon_ && ::testing::Test::HasFailure()) {
-    std::cout << "\n--- 最近 " << TlMonitor::kWaveDepth << " 个周期 ---\n"
+    std::cout << "\n--- 最近 " << TlMonitor::kWaveTail << " 个周期 ---\n"
               << mon_->waveform();
   }
 }

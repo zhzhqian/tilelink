@@ -69,9 +69,12 @@ class TlMonitor {
 
   const std::vector<Violation>& violations() const { return v_; }
 
-  // 最近 kWaveDepth 个周期的全部信号，供失败时转储（spec §10）。
-  static constexpr size_t kWaveDepth = 32;
-  std::string waveform() const;
+  // 波形转储（spec §10）。wave_ 保留**全量**周期历史；kWaveTail 只约束终端输出的
+  // 长度——名字曾是 kWaveDepth，那时它同时是环形容量，改成全量保留后继续叫 depth
+  // 会让人误以为超出的数据被丢了。
+  static constexpr size_t kWaveTail = 32;
+  std::string waveform() const;       // 尾部 kWaveTail 拍，给终端
+  std::string waveform_full() const;  // 全部周期，给 wave_write 落盘
 
   const std::unordered_map<uint32_t, Outstanding>& outstanding() const {
     return out_;
@@ -83,6 +86,9 @@ class TlMonitor {
  private:
   void check_a(uint64_t cycle, const ChanA& s);
   void check_d(uint64_t cycle, const ChanD& s);
+
+  // wave_[begin..end) 的格式化。waveform() 与 waveform_full() 只差 begin。
+  std::string waveform_range(size_t begin) const;
 
   LinkParams p_;
   const OutPort<ChanA>* a_ = nullptr;
@@ -106,8 +112,7 @@ class TlMonitor {
     ChanA    a;
     ChanD    d;
   };
-  std::vector<Beat> wave_;   // 环形：size() <= kWaveDepth
-  size_t            wave_head_ = 0;
+  std::vector<Beat> wave_;   // 全量，不设上限（内存边界见设计文档 §11）
 };
 
 }  // namespace tl

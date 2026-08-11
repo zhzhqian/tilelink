@@ -64,7 +64,7 @@ class TlTb : public ::testing::Test {
   // 同步预置 slave 与 scoreboard 的内存。
   void poke(uint64_t addr, const uint8_t* src, size_t n);
 
-  // 最近 kWaveDepth 个周期的信号轨迹。
+  // 最近 kWaveTail 个周期的信号轨迹。
   //
   // 一般不需要手动调用：TearDown 会在本用例失败时自动补一份。仅当你想把轨迹
   // 附在某条**特定**断言旁边（而不是等到用例结束）时才用它。
