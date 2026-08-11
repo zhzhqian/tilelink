@@ -2,6 +2,8 @@
 
 #include <iostream>
 
+#include "wave_log.h"
+
 namespace tl {
 
 void TlTb::build(const LinkParams& p, uint32_t latency_n, uint32_t depth,
@@ -208,6 +210,14 @@ void TlTb::TearDown() {
   if (mon_ && ::testing::Test::HasFailure()) {
     std::cout << "\n--- 最近 " << TlMonitor::kWaveTail << " 个周期 ---\n"
               << mon_->waveform();
+  }
+
+  // 独立的第二个 if，**不能**并进上面那条：TL_WAVE=all 的全部意义就是把跑绿的
+  // 测试也导出来当 diff 基线，而上面那条带着 HasFailure()，并进去等于静默废掉 all。
+  //
+  // 单 link 只出一个段：跨 link 精简图在单 link 下是全量信号图的真子集，加了是噪音。
+  if (mon_ && wave_should_write(::testing::Test::HasFailure())) {
+    dump_wave({{"完整信号图", mon_->waveform_full()}});
   }
 }
 
