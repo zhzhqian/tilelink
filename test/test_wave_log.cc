@@ -148,7 +148,7 @@ std::string slurp(const std::string& path) {
 // 两处刻意的选择：
 //   * 路径带 pid——固定路径会让并行跑的两个 tl_tests（普通构建与 sanitizer 构建）
 //     互删对方的文件，表现为随机红
-//   * 一律用 error_code 重载,绝不用会抛的那个——析构函数隐式 noexcept，一次
+//   * 一律用 error_code 重载，绝不用会抛的那个——析构函数隐式 noexcept，一次
 //     filesystem_error 就会 std::terminate 掉整个测试二进制。/tmp 是 sticky 的，
 //     在共享机器上删到别人的目录就会抛
 class TempWaveDir {
