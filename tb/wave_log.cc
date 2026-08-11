@@ -103,6 +103,14 @@ std::string wave_write(const std::vector<WaveSection>& sections) {
     if (s.body.empty()) continue;  // 不留孤零零的标题
     f << "=== " << s.title << " ===\n" << s.body << "\n";
   }
+
+  // ~ofstream 会吞掉 flush/close 的错误：磁盘满时文件被截断，却照样返回路径、
+  // 照样打印「波形已保存」。显式 close 并复查，让它响亮地失败。
+  f.close();
+  if (!f) {
+    ADD_FAILURE() << "波形文件写入未完成（磁盘满？）: " << path;
+    return {};
+  }
   return path;
 }
 

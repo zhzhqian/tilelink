@@ -7,6 +7,8 @@
 #include <fstream>
 #include <string>
 
+#include <unistd.h>  // ::getpid()，POSIX 而非标准库，单独一组
+
 #include "wave_log.h"
 
 using namespace tl;
@@ -142,15 +144,28 @@ std::string slurp(const std::string& path) {
 }
 
 // 每条落盘测试用自己的临时目录，互不干扰，析构时清理。
+//
+// 两处刻意的选择：
+//   * 路径带 pid——固定路径会让并行跑的两个 tl_tests（普通构建与 sanitizer 构建）
+//     互删对方的文件，表现为随机红
+//   * 一律用 error_code 重载,绝不用会抛的那个——析构函数隐式 noexcept，一次
+//     filesystem_error 就会 std::terminate 掉整个测试二进制。/tmp 是 sticky 的，
+//     在共享机器上删到别人的目录就会抛
 class TempWaveDir {
  public:
   explicit TempWaveDir(const char* tag)
       : dir_((std::filesystem::temp_directory_path() /
-              ("tl_wave_test_" + std::string(tag))).string()),
+              ("tl_wave_test_" + std::string(tag) + "_" +
+               std::to_string(::getpid())))
+                 .string()),
         guard_("TL_WAVE_DIR", dir_.c_str()) {
-    std::filesystem::remove_all(dir_);
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
   }
-  ~TempWaveDir() { std::filesystem::remove_all(dir_); }
+  ~TempWaveDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
   const std::string& dir() const { return dir_; }
 
  private:
@@ -176,6 +191,18 @@ TEST(WaveWriteTest, WritesSectionsAndReturnsPath) {
   EXPECT_NE(body.find("=== 紧凑图 ==="), std::string::npos);
   EXPECT_NE(body.find("=== L0 完整信号图 ==="), std::string::npos);
   EXPECT_NE(body.find("L0:10/00"), std::string::npos);
+
+  // 段序是「先全局后细节」，design §4/§10 靠它：紧凑图定位到第几拍不对，再翻
+  // 对应 link 的完整信号图。上面两条 find != npos 在任意顺序下都通过，钉不住这个。
+  EXPECT_EQ(body.find("# WaveWriteTest"), 0u);
+  EXPECT_LT(body.find("=== 紧凑图 ==="), body.find("=== L0 完整信号图 ==="));
+
+  // 重跑必须覆盖而不是追加——跨版本 diff 是这个功能的主要动机，万一哪天误用了
+  // std::ios::app，文件会越跑越长而没人察觉。
+  const std::string p2 = wave_write({{"紧凑图", "  0  L0:10/00\n"},
+                                     {"L0 完整信号图", "cycle a_val\n"}});
+  EXPECT_EQ(p2, p);
+  EXPECT_EQ(slurp(p2), body);
 }
 
 // 一份都没跑过周期时不该产生空文件——几百个空文件会把真正有内容的埋掉。
