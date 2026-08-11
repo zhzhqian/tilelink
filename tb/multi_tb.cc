@@ -57,8 +57,13 @@ const char* kWaveHeader =
 // 图例必须带在标题里：文件是给人事后翻阅、diff、贴进 issue 的那份产物，是**最**
 // 需要自解释的。终端那份的图例在 kWaveHeader 里，文件段只有标题这一行可用；不带
 // 图例的话读者看到 `L0:01/01 | dn:01/01` 无从知道哪一位是 valid 哪一位是 ready。
+// 后缀 a<src>/d<src> 也必须解释：上游 a<src> 与下游 dn 那份 a<src> 的对照，正是
+// XBAR_A_SOURCE_MAP / XBAR_D_SOURCE_UNMAP 盯的 source ID 重映射，是这张图里最有
+// 诊断价值的一对 token。kWaveTitle 只走文件那一路（终端用 kWaveHeader），改它不
+// 影响终端逐字节一致。
 const char* kWaveTitle =
-    "跨 link 紧凑图（L{i}:a_valid a_ready/d_valid d_ready）";
+    "跨 link 紧凑图（L{i}:a_valid a_ready/d_valid d_ready；"
+    "a<src>/d<src> = 该 beat 的 source）";
 
 // 3 个 multi fixture 的段构成完全相同，收敛成一份：紧凑图看全局定位到「第几拍开始
 // 不对」，再按 link 翻完整信号图看 opcode / addr / source。段序先全局后细节。

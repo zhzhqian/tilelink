@@ -211,7 +211,9 @@ cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j \
 - **`tb/ready_pattern.{h,cc}` `ReadyPattern` / `ReadyGen`** —— 背压激励，**testbench-only**。两个 DUT 类不得有任何
   测试专用旋钮（曾把 `ReadyPattern` / `set_max_outstanding` 放进 DUT，已作为设计错误修正）。同 seed 必然同序列。
 
-### 四个 fixture，按「谁被测、谁施压」选
+### 七个 fixture，按「谁被测、谁施压」选
+
+单 link（`tb/tb.h`、`tb/stub_tb.h`）：
 
 | fixture | 组成 | 用途 | 终态 |
 |---|---|---|---|
@@ -219,6 +221,14 @@ cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j \
 | `StubTb`（`tb/stub_tb.h`） | stub ↔ stub + monitor | checker 负向自检，可构造任意非法信号 | **全绿** |
 | `RealMasterStubSlaveTb` | 真 master + stub slave | 给 master 施加任意/随机 A 侧背压 | 依赖 DUT |
 | `StubMasterRealSlaveTb` | stub master + 真 slave | 唯一能触发 slave「被拒后必须重新 present」（§5 rule 2）的手段 | 依赖 DUT |
+
+多 master（`tb/multi_tb.h`，多 master + crossbar 轮加入）：
+
+| fixture | 组成 | 用途 | 终态 |
+|---|---|---|---|
+| `MultiMasterTb` | N 真 master + 真 xbar + 真 slave + (N+1) monitor + checker + scoreboard | 功能、并发、背压、时序、quiescent 前进性 | 依赖 xbar DUT |
+| `StubXbarTb` | N stub master + stub xbar + stub slave | xbar checker 的负向自检，可注入任意非法 xbar 行为 | **全绿** |
+| `RealXbarStubTb` | N stub master + 真 xbar + stub slave | 给真 xbar 施加任意上/下游背压；唯一能触发 xbar「D beat 被拒后重新 present」的手段 | 依赖 xbar DUT |
 
 `TlTb::TearDown()` 是兜底网：自动断言无违规、master `idle()`、两侧无悬空 `valid`，并在失败时补一份波形。
 负向用例置 `expect_violations_ = true` 关掉它。`run_until_idle(budget, expect_timeout)` 的第二个参数用于故意
