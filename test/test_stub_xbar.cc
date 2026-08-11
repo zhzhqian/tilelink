@@ -163,3 +163,16 @@ TEST_F(StubXbarTest, PortLayerFiredObligations) {
   ASSERT_EQ(m_[0]->captured().size(), 1u);
   EXPECT_EQ(m_[0]->captured()[0].source, 1u);
 }
+
+// 与 TbSelfTest.WaveformIsRecordedAndBounded 配对的 multi 侧守卫。本轮把
+// wave_lines_ 从 32 条上限的 deque 换成全量 WaveLog，终端那一路必须仍只打尾部
+// kWaveTail 拍——漏改 waveform() 就会把几百行糊到屏幕上，而那一步的判据本来
+// 只有人工核对。
+TEST_F(StubXbarTest, TerminalWaveformStaysBounded) {
+  build(2);
+  run(100);
+  const std::string w = waveform();
+  size_t lines = 0;
+  for (char c : w) if (c == '\n') ++lines;
+  EXPECT_EQ(lines, TlMonitor::kWaveTail + 1);  // 表头 1 行 + 尾部 32 行
+}
