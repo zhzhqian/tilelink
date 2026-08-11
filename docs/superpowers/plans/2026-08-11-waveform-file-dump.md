@@ -811,6 +811,44 @@ git commit -m "refactor(tb): monitor 波形改全量保留，kWaveDepth 更名 k
 - Modify: `tb/multi_tb.h:96-97`（`MultiMasterTb`）、`:120-131`（`StubXbarTb`）、`:163-174`（`RealXbarStubTb`）
 - Modify: `tb/multi_tb.cc`
 
+- [ ] **Step 0: 先加 multi 侧的「终端有界」回归守卫，并确认它在改动前就绿**
+
+Step 3 被本计划标为「最容易漏」，而它的验收判据是**人工**核对终端字节一致。单 link 侧早有
+`TbSelfTest.WaveformIsRecordedAndBounded` 守着同一件事，multi 侧不该只靠眼睛。
+
+在 `test/test_stub_xbar.cc` 末尾追加（`StubXbarTest` 派生自 `StubXbarTb`，不依赖 DUT，
+今天 22/22 全绿）：
+
+```cpp
+// 与 TbSelfTest.WaveformIsRecordedAndBounded 配对的 multi 侧守卫。本轮把
+// wave_lines_ 从 32 条上限的 deque 换成全量 WaveLog，终端那一路必须仍只打尾部
+// kWaveTail 拍——漏改 waveform() 就会把几百行糊到屏幕上，而那一步的判据本来
+// 只有人工核对。
+TEST_F(StubXbarTest, TerminalWaveformStaysBounded) {
+  build(2);
+  run(100);
+  const std::string w = waveform();
+  size_t lines = 0;
+  for (char c : w) if (c == '\n') ++lines;
+  EXPECT_EQ(lines, TlMonitor::kWaveTail + 1);  // 表头 1 行 + 尾部 32 行
+}
+```
+
+```bash
+cmake --build build --target check 2>&1 | tail -3
+./build/tl_tests --gtest_filter='StubXbarTest.TerminalWaveformStaysBounded'
+```
+
+Expected: **这一条现在就绿**（改动前 deque 有 32 条上限，「遍历全部」恰好等于「尾部 32 行」）。
+它是回归守卫，不是 TDD 红——绿了才说明它测的是对的东西。总数 422 → 423。
+
+先提交它，这样后面的实现改动能被它独立守住：
+
+```bash
+git add test/test_stub_xbar.cc
+git commit -m "test(tb): multi 侧终端波形有界守卫（改动前后都必须 33 行）"
+```
+
 - [ ] **Step 1: 改 `tb/multi_tb.h`**
 
 在 include 区加 `#include "wave_log.h"`。
@@ -936,14 +974,19 @@ std::string RealXbarStubTb::waveform() const {
   if (::testing::Test::HasFailure()) {
     std::cout << "\n" << waveform();
   }
-  if (!masters_.empty() && wave_should_write(::testing::Test::HasFailure())) {
+  if (mon_dn_ && wave_should_write(::testing::Test::HasFailure())) {
     dump_wave(multi_sections(wave_, mon_up_, *mon_dn_));
   }
 ```
 
-**`!masters_.empty()` 不是照抄兄弟 fixture 的样板，它是必需的。** `mon_dn_` 在 `build()`
-跑之前是空 `unique_ptr`，而 `*mon_dn_` 是作为实参求值的。上面那句终端 dump 没有守卫是
-因为 `waveform()` 一个指针都不碰——纯属巧合，新增这行就把这个巧合破坏了。两条会踩中的路径：
+**这个守卫是必需的，而且判据要写成 `mon_dn_` 而不是 `!masters_.empty()`。** 被解引用的
+就是 `mon_dn_`（`build()` 之前它是空 `unique_ptr`，而 `*mon_dn_` 是作为实参求值的），
+直接判它非空最准确；`masters_` 只是个代理——它在 `build()` 里更早被填（`:73` vs `:99`），
+拿它当条件还得额外论证中间那段窗口不可达。`mon_dn_` 非空也蕴含 `mon_up_` 已填好，
+覆盖 `multi_sections` 的另一个依赖。
+
+上面那句终端 dump 没有守卫是因为 `waveform()` 一个指针都不碰——纯属巧合，新增这行就把
+这个巧合破坏了。两条会踩中的路径：
 
 - `TL_WAVE=all` 让 `wave_should_write(false)` 对**每个** `MultiMasterTb` 用例都为真，
   于是第一个不调 `build()` 的未来用例直接段错误——而 Task 6 Step 4 跑的正是这个命令；
@@ -1129,10 +1172,10 @@ ctest 2>&1 | grep -ciE 'AddressSanitizer|runtime error'
 ls build-asan/wave/ | wc -l
 ```
 
-Expected: 两个构建都是 **366 绿 + 56 红，总 422**;非预期红 0;sanitizer 报告 0 条;
+Expected: 两个构建都是 **367 绿 + 56 红，总 423**;非预期红 0;sanitizer 报告 0 条;
 `build-asan/wave/` 与 `build/wave/` 各自有产物
 
-总数推导（起始 407）：Task 1 +4、Task 2 +6、Task 3 +4、Task 4 +1 = 422。红始终是 56——
+总数推导（起始 407）：Task 1 +4、Task 2 +6、Task 3 +4、Task 4 +1、Task 5 +1 = 423。红始终是 56——
 本计划一条 DUT 代码都不碰，红的数量**必须**全程不变，任何变动都是回归。
 
 - [ ] **Step 3: Commit**
@@ -1161,7 +1204,7 @@ git commit -m "docs: CLAUDE.md 补波形落盘（TL_WAVE / TL_WAVE_DIR）"
 
 | 项 | 判据 |
 |---|---|
-| 测试 | 普通构建与 ASan 双跑均 366 绿 + 56 红（总 422）；非预期红 0；sanitizer 报告 0 条 |
+| 测试 | 普通构建与 ASan 双跑均 367 绿 + 56 红（总 423）；非预期红 0；sanitizer 报告 0 条 |
 | 终端 | 与改动前逐字节一致，除了多一行 `波形已保存: ...` |
 | 隔离 | `build/wave/` 与 `build-asan/wave/` 互不覆盖 |
 | 洁净 | `./build/tl_tests --gtest_filter=<单条>` 不在仓库根产生任何文件 |

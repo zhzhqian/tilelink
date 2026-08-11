@@ -87,7 +87,8 @@ class TlMonitor {
   void check_a(uint64_t cycle, const ChanA& s);
   void check_d(uint64_t cycle, const ChanD& s);
 
-  // wave_[begin..end) 的格式化。waveform() 与 waveform_full() 只差 begin。
+  // wave_[begin, size()) 的格式化。waveform() 与 waveform_full() 只差 begin；
+  // end 恒为 size()，故刻意不做成两参数——没人需要中间那一段窗口。
   std::string waveform_range(size_t begin) const;
 
   LinkParams p_;

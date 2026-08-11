@@ -42,7 +42,10 @@ bool wave_should_write(bool failed) {
 
 namespace {
 
-// 文件名净化。gtest 的参数化测试名含 '/'，本项目目前没有参数化测试，但不值得赌。
+// 文件名净化。gtest 的参数化测试名含 '/'，而本项目**确实有** 6 个 TEST_P 套件
+// （test_ops.cc、test_backpressure.cc），名字形如
+// SeedAndPercent/MasterUnderRandomAStallTest.AllTransactionsCompleteUnderRandomStall/0，
+// 带两个 '/'。不净化就会被当成路径分隔符，写进不存在的子目录从而整份丢失。
 std::string sanitize(const std::string& s) {
   std::string out;
   out.reserve(s.size());
