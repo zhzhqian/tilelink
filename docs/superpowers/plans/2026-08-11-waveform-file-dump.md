@@ -358,6 +358,34 @@ git commit -m "feat(tb): TL_WAVE 三档策略解析"
 - Modify: `CMakeLists.txt:105-107`
 - Test: `test/test_wave_log.cc`（追加）
 
+**另外三处 Task 2 评审带过来的小改，一并做在同一个 commit 里**（这几个文件本 Task 反正要开）：
+
+1. **`EnvGuard::name_` 从 `const char*` 改成 `std::string`。** 析构函数会解引用它，现在所有
+   调用点都传字面量所以安全，但 `EnvGuard g(some_string.c_str(), ...)` 会变成析构时的
+   heap-use-after-free——本项目强制跑 ASan，那份报告出现在析构函数里会格外难查。
+   `value` 不用改：`setenv` 会立即拷贝。
+2. **把 `EnvGuard` 挪进匿名 namespace。** `tl_tests` 把 `test/*.cc` 全链进一个二进制，
+   将来另一个 TU 定义同名 file-scope `class EnvGuard`（这名字很好猜）就是 ODR 违反，
+   ill-formed-NDR，**无诊断**。同一 TU 内的匿名 namespace 是同一个，所以挪进去之后
+   下面的 `TempWaveDir` 照样能用。仓库里 `test_ops.cc`、`test_atomic.cc`、
+   `test_scoreboard.cc`、`test_ready_pattern.cc`、`test_atomic_model.cc` 五个文件的
+   helper 都是这么放的，这也是既有风格。
+3. **`WaveSection` 的注释补一句同型相邻字段警告。** 它是 `title` / `body` 两个相邻
+   `std::string`，而 Tasks 3/5/6 的每个调用点都是位置初始化（`{{"紧凑图", compact.all()}}`）。
+   写反了编译干净通过，然后静默输出一个 600 行的 `=== ... ===` 标题。CLAUDE.md 对
+   `WatchdogLimits` / `ReadyPattern` / `Rsp` 挂着同一条警告，这里要跟上：
+
+```cpp
+// 波形文件的一个段：标题 + 正文。
+//
+// title / body 同型相邻，位置初始化写反不会有编译期诊断（会静默把整块正文当标题
+// 输出）。新增字段一律追加到末尾——同 WatchdogLimits / ReadyPattern / Rsp 的约定。
+struct WaveSection {
+  std::string title;
+  std::string body;
+};
+```
+
 - [ ] **Step 1: 先加 CMake 宏（否则下一步的实现无法编译）**
 
 在 `CMakeLists.txt` 第 107 行 `target_link_libraries(tltb PUBLIC tl ${TL_GTEST})` 之后插入：
@@ -445,6 +473,18 @@ TEST(WaveWriteTest, EmptySectionsAreSkipped) {
   EXPECT_NE(body.find("=== 有内容 ==="), std::string::npos);
   EXPECT_EQ(body.find("=== 没内容 ==="), std::string::npos);
 }
+
+// off 下一份都不写。这一条把「off 不产文件」从 7 处 fixture 调用点的约定变成
+// wave_write 自己的保证——将来谁漏包一个 if (wave_should_write(...))，off 不会
+// 静默失效。同时它让上面三条里的 EnvGuard pol("TL_WAVE","all") 变成真正起作用的
+// setup（否则那几行是死代码，还会让人误以为 wave_write 本来就不看策略）。
+TEST(WaveWriteTest, OffPolicyWritesNothing) {
+  TempWaveDir tmp("off");
+  EnvGuard    pol("TL_WAVE", "off");
+
+  EXPECT_EQ(wave_write({{"有内容", "x\n"}}), "");
+  EXPECT_FALSE(std::filesystem::exists(tmp.dir()));
+}
 ```
 
 - [ ] **Step 3: 跑测试确认失败**
@@ -458,8 +498,9 @@ Expected: 编译失败,`'wave_write' was not declared in this scope`
 - [ ] **Step 4: 在 `tb/wave_log.h` 的 `wave_should_write` 声明之后追加**
 
 ```cpp
-// 写 <dir>/wave_<Suite>.<Test>.txt，返回写入路径；空串 = 没写（全部 body 为空，
-// 或目录/文件创建失败——后者会 ADD_FAILURE，报告基础设施坏了应当响亮）。
+// 写 <dir>/wave_<Suite>.<Test>.txt，返回写入路径；空串 = 没写。三种情况会没写：
+// 策略是 Off、全部 body 为空、目录或文件创建失败（后者会 ADD_FAILURE——报告基础
+// 设施自己坏了应当响亮）。
 //
 // dir 默认编译期注入的 TL_WAVE_DIR_DEFAULT（= ${CMAKE_BINARY_DIR}/wave），
 // TL_WAVE_DIR 环境变量可覆盖。
@@ -517,6 +558,12 @@ std::string wave_dir() {
 }  // namespace
 
 std::string wave_write(const std::vector<WaveSection>& sections) {
+  // off 时直接短路。调用方本应先问 wave_should_write()——那是为了跳过昂贵的字符串
+  // 组装，仍然要做——但那个不变量分散在 7 个 fixture 的 TearDown 里，漏包一个不会
+  // 有任何报错，唯一的守卫是一条人工 shell 检查。这里再兜一道，让「off 一份不写」
+  // 成为本函数的结构性保证而不是调用约定。
+  if (wave_policy() == WavePolicy::Off) return {};
+
   const ::testing::TestInfo* info =
       ::testing::UnitTest::GetInstance()->current_test_info();
   // 见头注：只能从 TearDown() 调。fixture 析构函数里这个指针是 null，静默退化会
@@ -566,7 +613,7 @@ cmake --build build --target check 2>&1 | tail -5
 ./build/tl_tests --gtest_filter='WaveWriteTest.*'
 ```
 
-Expected: `WaveWriteTest.*` 3 条全绿;失败数仍为 56
+Expected: `WaveWriteTest.*` 4 条全绿;失败数仍为 56;总数 417 → 421
 
 - [ ] **Step 7: Commit**
 
@@ -1047,6 +1094,11 @@ sanitizer 那轮的波形不会被普通构建覆盖。`TL_WAVE=all` 下 400 余
 注意 `off` 跳过的是**组装与落盘**，不是**累积**——波形数据照样每周期存进内存
 （`TlMonitor::sample()` / `snap_wave()` 都在 `tick()` 里，早于任何策略判断）。
 它不是内存逃生阀。
+
+**值只认小写精确匹配**，写错的值一律退化成默认行为（只写失败的）。两个方向的
+后果不对称：`TL_WAVE=OFF` 拼错了无害（你会拿到不想要的文件，一眼看得见）；
+`TL_WAVE=ALL` 拼错了则在全绿那一跑**静默什么都不给**——没有文件、没有诊断，
+而通过的测试本来也不打印任何东西。拿基线时先 `ls <构建目录>/wave/ | wc -l` 确认。
 ```
 
 同时把该文件中「32 周期环形波形缓冲（`waveform()`）」这处描述改为「32 周期终端波形 +
@@ -1064,10 +1116,10 @@ ctest 2>&1 | grep -ciE 'AddressSanitizer|runtime error'
 ls build-asan/wave/ | wc -l
 ```
 
-Expected: 两个构建都是 **365 绿 + 56 红，总 421**;非预期红 0;sanitizer 报告 0 条;
+Expected: 两个构建都是 **366 绿 + 56 红，总 422**;非预期红 0;sanitizer 报告 0 条;
 `build-asan/wave/` 与 `build/wave/` 各自有产物
 
-总数推导（起始 407）：Task 1 +4、Task 2 +6、Task 3 +3、Task 4 +1 = 421。红始终是 56——
+总数推导（起始 407）：Task 1 +4、Task 2 +6、Task 3 +4、Task 4 +1 = 422。红始终是 56——
 本计划一条 DUT 代码都不碰，红的数量**必须**全程不变，任何变动都是回归。
 
 - [ ] **Step 3: Commit**
@@ -1096,7 +1148,7 @@ git commit -m "docs: CLAUDE.md 补波形落盘（TL_WAVE / TL_WAVE_DIR）"
 
 | 项 | 判据 |
 |---|---|
-| 测试 | 普通构建与 ASan 双跑均 365 绿 + 56 红（总 421）；非预期红 0；sanitizer 报告 0 条 |
+| 测试 | 普通构建与 ASan 双跑均 366 绿 + 56 红（总 422）；非预期红 0；sanitizer 报告 0 条 |
 | 终端 | 与改动前逐字节一致，除了多一行 `波形已保存: ...` |
 | 隔离 | `build/wave/` 与 `build-asan/wave/` 互不覆盖 |
 | 洁净 | `./build/tl_tests --gtest_filter=<单条>` 不在仓库根产生任何文件 |
