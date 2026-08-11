@@ -61,8 +61,11 @@ TEST_F(XbarBackpressureTest, DRejectedThenRePresented) {
   build(/*n_masters=*/1);
   ReadyPattern rp;
   rp.kind   = ReadyPattern::EveryK;
-  rp.k      = 4;
-  rp.offset = 1;  // 第一拍必拒
+  rp.k      = 16;
+  rp.offset = 1;  // 首个 ready 高拍在周期 15：无论 xbar 在周期 3（旁路，义务 7
+                  // 允许）还是周期 4（寄存）首次 present，都必然先被拒若干拍。
+                  // k 取小了会恰好让旁路实现的 first present 撞上 ready 高拍，
+                  // 把合规实现判红。
   m_[0]->set_d_ready_pattern(rp);
 
   present_until_accepted(0, mk_get(up_, 0x1000, /*src=*/3));
