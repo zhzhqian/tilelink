@@ -107,6 +107,11 @@ cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 截至 2026-08-
 ctest 2>&1 | grep 'Failed' | grep -cvE 'Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure'  # 期望 0
 ```
 
+**上面第二条必须用不带 `--output-on-failure` 的 `ctest`。** 两个判据要的 flag 恰好相反，
+别统一：sanitizer 那条**必须**加（不加则 grep 结构上恒为 0，见下），而这条**必须**不加——
+加了会得到误导性的 55，因为 gtest 会把 `EXPECT_TRUE` 的失败正文也打出来，其中的裸
+`Failed` 行不带测试名，前缀过滤匹配不上。
+
 红的判据：**失败项全部匹配 `Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure`
 前缀**（gtest suite 名），即 `test/test_multi_*.cc` 的全部用例。红的形态是
 `run_until_idle` 超预算 + 死锁报告 + `XBAR_A_STALL` 噪音——这是 TDD 的预期状态。
@@ -132,6 +137,12 @@ TL-UH 那轮的规格与实施记录见 `docs/superpowers/specs/2026-08-05-tl-uh
 cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j \
   && (cd build-asan && ctest --output-on-failure)
 ```
+
+**`--output-on-failure` 不能省。** 不加它 `ctest` 会把测试输出整个吞掉，于是
+`ctest 2>&1 | grep -c AddressSanitizer` **结构上恒为 0** —— 一份看起来干净的报告。
+2026-08-11 那轮就是这么让一个真实的 heap-buffer-overflow（`run_until_captured` 越界读
+`want[l]`）在错误判据下静默存活了好几轮的。判据本身也要 grep `ERROR: AddressSanitizer`
+而非裸 `AddressSanitizer`，后者会被 ASan 自己的无害说明行匹配到。
 
 `.vscode/tasks.json` 里那条「仅非 DUT（应 163/163）」的排除清单**已经过期**，别当基线用；
 现在按上面那两条命令核对。
