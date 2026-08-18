@@ -216,7 +216,7 @@ void RealMasterStubSlaveTb::TearDown() {
   EXPECT_TRUE(mon_->violations().empty()) << report();
   // 与 TlTb::TearDown 对齐：只查"无违规"会让一个中途卡死的测试悄悄通过。
   EXPECT_TRUE(m_->idle()) << "测试结束时 master 仍有未完成事务\n" << report();
-  EXPECT_FALSE(m_->A.valid) << "测试结束时 a_valid 仍悬着";
+  EXPECT_FALSE(m_->A.is_valid()) << "测试结束时 a_valid 仍悬着";
   }
 // 本用例只要失败过就补一份周期轨迹，且只补一次。理由同 TlTb::TearDown：
   // 波形有 33 行，若让 report() 内嵌，一个串了两次 report() 的用例会打两份。

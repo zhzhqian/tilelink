@@ -15,18 +15,16 @@ TEST_F(TbSelfTest, BuildWiresPortsBothDirections) {
   build(LinkParams{}, /*latency_n=*/1, /*depth=*/1);
 
   // A: master.A(out) -> slave.A(in)
-  ASSERT_NE(slave_->A.sig, nullptr);
-  ASSERT_NE(slave_->A.valid, nullptr);
-  ASSERT_NE(master_->A.ready, nullptr);
-  master_->A.sig.address = 0xABCD;
-  EXPECT_EQ(slave_->A.sig->address, 0xABCDull);
+  ASSERT_TRUE(slave_->A.is_bound());
+  ASSERT_TRUE(master_->A.is_bound());
+  master_->A.signal().address = 0xABCD;
+  EXPECT_EQ(slave_->A.get_signal().address, 0xABCDull);
 
   // D: slave.D(out) -> master.D(in)
-  ASSERT_NE(master_->D.sig, nullptr);
-  ASSERT_NE(master_->D.valid, nullptr);
-  ASSERT_NE(slave_->D.ready, nullptr);
-  slave_->D.sig.source = 7;
-  EXPECT_EQ(master_->D.sig->source, 7u);
+  ASSERT_TRUE(master_->D.is_bound());
+  ASSERT_TRUE(slave_->D.is_bound());
+  slave_->D.signal().source = 7;
+  EXPECT_EQ(master_->D.get_signal().source, 7u);
 }
 
 TEST_F(TbSelfTest, RunAdvancesCycleCounter) {
@@ -84,30 +82,30 @@ TEST_F(TbSelfTest, WaveformColumnsAlignAcrossValidAndInvalidRows) {
 
   run(1);  // 一行两侧皆 invalid
 
-  master_->A.sig.opcode  = OpA::PutPartialData;
+  master_->A.signal().opcode  = OpA::PutPartialData;
   // 用范围内地址：本用例只关心波形的列对齐，不该顺带把流量灌给 slave。
   // 越界地址的 denied 义务由 test_ops.cc 的 DeniedPutOutOfRange* 专门覆盖。
-  master_->A.sig.address = kBase + 0x0ab8;   // 在 [kBase, kBase+kBytes) 内，8 字节对齐
-  master_->A.sig.size    = 3;
+  master_->A.signal().address = kBase + 0x0ab8;   // 在 [kBase, kBase+kBytes) 内，8 字节对齐
+  master_->A.signal().size    = 3;
   // 刻意与下面的 d_source 取不同的值：两列同值时，"a_src 落在分隔符左侧" 这条
   // 断言会因为匹配到 d_src 而空绿。
-  master_->A.sig.source  = 5;
-  master_->A.sig.mask    = 0xA5;
-  master_->A.sig.data    = 0xdeadbeefcafef00dull;
-  master_->A.valid  = true;
-  slave_->A.ready   = true;
-  slave_->D.sig.opcode = OpD::AccessAckData;
-  slave_->D.sig.source = 9;
-  slave_->D.sig.size   = 3;
-  slave_->D.sig.denied = true;
-  slave_->D.sig.corrupt = true;
-  slave_->D.sig.data   = 0x0123456789abcdefull;
-  slave_->D.valid   = true;
-  master_->D.ready  = true;
+  master_->A.signal().source  = 5;
+  master_->A.signal().mask    = 0xA5;
+  master_->A.signal().data    = 0xdeadbeefcafef00dull;
+  master_->A.set_valid();
+  slave_->A.set_ready();
+  slave_->D.signal().opcode = OpD::AccessAckData;
+  slave_->D.signal().source = 9;
+  slave_->D.signal().size   = 3;
+  slave_->D.signal().denied = true;
+  slave_->D.signal().corrupt = true;
+  slave_->D.signal().data   = 0x0123456789abcdefull;
+  slave_->D.set_valid();
+  master_->D.set_ready();
   run(1);  // 一行两侧皆 valid
 
-  master_->A.valid = false;
-  slave_->D.valid  = false;
+  master_->A.unset_valid();
+  slave_->D.unset_valid();
   run(1);
 
   const std::string w = mon_->waveform();

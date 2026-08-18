@@ -34,11 +34,19 @@ class XbarBackpressureTest : public RealXbarStubTb {
   }
 
   // present 直到被 xbar 接受（a_fired_last_cycle 捕捉握手后的那一拍）再撤回。
+  //
+  // 顺序是 load-bearing：**先 run(1) 再判**。a_fired_last_cycle() 是锁存值，只在
+  // master 的 tick 里更新，所以进函数时它可能还带着**上一个 beat** 的 true——
+  // 同一条 link 连续调用、中间没有任何 run() 时必然如此（循环只可能在它为 true
+  // 时退出）。照旧「先判后跑」会让循环零次迭代，紧随的 drive_a(...,false) 立刻
+  // 把 valid 撤掉，这个 beat 一拍都没上过线，对任何 DUT 都不可能被受理。
+  // RandomDReadyFixedSeedReproducible 就是这么只发出 1 条（而非 3 条）的。
   void present_until_accepted(uint32_t link, const ChanA& sig,
                               uint64_t budget = 512) {
     drive_a(link, sig, true);
-    for (uint64_t i = 0; i < budget && !m_[link]->a_fired_last_cycle(); ++i) {
+    for (uint64_t i = 0; i < budget; ++i) {
       run(1);
+      if (m_[link]->a_fired_last_cycle()) break;
     }
     drive_a(link, ChanA{}, false);
   }
@@ -80,7 +88,7 @@ TEST_F(XbarBackpressureTest, DRejectedThenRePresented) {
   bool saw_reject = false;
   for (int i = 0; i < 100 && m_[0]->captured().empty(); ++i) {
     run(1);
-    if (xbar_->up_d(0).valid && !m_[0]->D.ready) saw_reject = true;
+    if (xbar_->up_d(0).is_valid() && !m_[0]->D.is_ready()) saw_reject = true;
   }
   EXPECT_TRUE(saw_reject) << "第一拍拒收未发生，重新 present 路径未被走到";
   ASSERT_EQ(m_[0]->captured().size(), 1u);
@@ -105,7 +113,14 @@ TEST_F(XbarBackpressureTest, PerLinkDReadyPatternsMixed) {
 }
 
 TEST_F(XbarBackpressureTest, DownstreamAStallThenRelease) {
-  build();
+  // 下面故意让 stub slave 停 100 拍。这 100 不只要跟 xbar_a_forward_limit（512）比，
+  // 还要跟**下游 monitor 的 a_stall_limit（默认 64）**比，否则 [dn] 必报 A_STALL
+  // ——那是对 stub slave 的正确指控（§5 rule 3i），不是 xbar 的问题。
+  // build() 只把这个值交给下游 monitor，上游那几个的 a_stall_limit 恒为 0
+  // （见 multi_tb.cc:505，上游豁免判据由 XBAR_A_STALL 接管）。
+  WatchdogLimits w;
+  w.a_stall_limit = 128;
+  build(/*n_masters=*/2, LinkParams{}, /*slave_latency=*/1, w);
   s_->set_a_ready_pattern(ReadyPattern{ReadyPattern::Never});
   present_until_accepted(0, mk_get(up_, 0x1000, 1));  // 收进 xbar 缓冲
   drive_a(1, mk_get(up_, 0x1040, 2), true);           // 持续 present，等待 grant
@@ -114,6 +129,17 @@ TEST_F(XbarBackpressureTest, DownstreamAStallThenRelease) {
   EXPECT_TRUE(m_[0]->captured().empty());
 
   s_->set_a_ready_pattern(ReadyPattern{});  // Always：放行
+  // link 1 被受理后必须撤回：stub master 每拍无条件 A.valid = next_valid_，不撤回
+  // 就会一直重复 present 同一个 source=2，而 xbar 每空出一格 a_buf_ 就会再受理
+  // 一次（实测受理于 103/105/107），L1 的 monitor 因此报 A_SOURCE_UNIQUE（§6.4：
+  // 在途 id 必须唯一）。这不是 xbar 能回避的——义务 11 / §5 rule 3i 要求它在下游
+  // 无未答复请求时最终受理 present 的 A；反过来「上一条没答复前不收下一条」又会
+  // 让 MultiTimingTest.SequentialSameMasterPipelined 的 ≤2 拍间隔必红。
+  for (int i = 0; i < 500; ++i) {
+    run(1);
+    if (m_[1]->a_fired_last_cycle()) break;
+  }
+  drive_a(1, ChanA{}, false);
   ASSERT_TRUE(run_until_captured({1, 1}, 500));
   EXPECT_EQ(m_[0]->captured()[0].source, 1u);
   EXPECT_EQ(m_[1]->captured()[0].source, 2u);
@@ -190,9 +216,9 @@ TEST_F(XbarBackpressureTest, XbarIdleAfterBackpressureDrains) {
   ASSERT_TRUE(run_until_captured({1, 0}, 500));  // link 1 不发请求，期望 0
   run(8);  // 给 xbar 排空的余量
   EXPECT_TRUE(xbar_->idle());
-  EXPECT_FALSE(xbar_->A.valid);
-  EXPECT_FALSE(xbar_->up_d(0).valid);
-  EXPECT_FALSE(s_->D.valid);
+  EXPECT_FALSE(xbar_->A.is_valid());
+  EXPECT_FALSE(xbar_->up_d(0).is_valid());
+  EXPECT_FALSE(s_->D.is_valid());
 }
 
 // ===================================================================

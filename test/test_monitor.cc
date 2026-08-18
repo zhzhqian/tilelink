@@ -32,57 +32,57 @@ class MonitorTest : public ::testing::Test {
 
   // 保持 d_valid 高、d_ready 低共 n 个周期（master 拒收）
   void stall_d(const ChanD& s, uint64_t n) {
-    d_out_.sig   = s;
-    d_out_.valid = true;
-    d_in_.ready  = false;
+    d_out_.set_signal(s);
+    d_out_.set_valid();
+    d_in_.unset_ready();
     for (uint64_t i = 0; i < n; ++i) mon_->sample(cyc_++);
   }
 
   // 空转 n 个周期，两侧 valid 均低
   void idle(uint64_t n) {
-    a_out_.valid = false;
-    d_out_.valid = false;
-    a_in_.ready  = true;
-    d_in_.ready  = true;
+    a_out_.unset_valid();
+    d_out_.unset_valid();
+    a_in_.set_ready();
+    d_in_.set_ready();
     for (uint64_t i = 0; i < n; ++i) mon_->sample(cyc_++);
   }
 
   // 让 A 在本周期完成一次握手，采样后回落
   void fire_a(const ChanA& s) {
-    a_out_.sig   = s;
-    a_out_.valid = true;
-    a_in_.ready  = true;
+    a_out_.set_signal(s);
+    a_out_.set_valid();
+    a_in_.set_ready();
     mon_->sample(cyc_++);
-    a_out_.valid = false;
-    a_in_.ready  = false;
+    a_out_.unset_valid();
+    a_in_.unset_ready();
   }
 
   // A 被拒绝一周期（valid 高、ready 低）
   void reject_a(const ChanA& s) {
-    a_out_.sig   = s;
-    a_out_.valid = true;
-    a_in_.ready  = false;
+    a_out_.set_signal(s);
+    a_out_.set_valid();
+    a_in_.unset_ready();
     mon_->sample(cyc_++);
-    a_out_.valid = false;
+    a_out_.unset_valid();
   }
 
   // 让 D 在本周期完成一次握手，采样后回落
   void fire_d(const ChanD& s) {
-    d_out_.sig   = s;
-    d_out_.valid = true;
-    d_in_.ready  = true;
+    d_out_.set_signal(s);
+    d_out_.set_valid();
+    d_in_.set_ready();
     mon_->sample(cyc_++);
-    d_out_.valid = false;
-    d_in_.ready  = false;
+    d_out_.unset_valid();
+    d_in_.unset_ready();
   }
 
   // 零延迟 slave：同一周期 A 与 D 双双握手（§4.2 明示合法）
   void fire_a_and_d(const ChanA& a, const ChanD& d) {
-    a_out_.sig = a;  a_out_.valid = true;  a_in_.ready = true;
-    d_out_.sig = d;  d_out_.valid = true;  d_in_.ready = true;
+    a_out_.set_signal(a);  a_out_.set_valid();  a_in_.set_ready();
+    d_out_.set_signal(d);  d_out_.set_valid();  d_in_.set_ready();
     mon_->sample(cyc_++);
-    a_out_.valid = false;  a_in_.ready = false;
-    d_out_.valid = false;  d_in_.ready = false;
+    a_out_.unset_valid();  a_in_.unset_ready();
+    d_out_.unset_valid();  d_in_.unset_ready();
   }
 
   // 按 Table 15 构造该请求的唯一合法响应
@@ -132,10 +132,10 @@ class MonitorTest : public ::testing::Test {
 };
 
 TEST_F(MonitorTest, NoViolationWhenNothingFires) {
-  a_out_.valid = false;
-  d_out_.valid = false;
-  a_in_.ready  = true;
-  d_in_.ready  = true;
+  a_out_.unset_valid();
+  d_out_.unset_valid();
+  a_in_.set_ready();
+  d_in_.set_ready();
   mon_->sample(cyc_++);
   EXPECT_EQ(nviol(), 0u);
 }
@@ -505,9 +505,9 @@ TEST_F(MonitorTest, DetectsSlaveStallingAReadyWithNothingOutstanding) {
   rebuild(WatchdogLimits{/*d_stall_limit=*/64, /*outstanding_limit=*/1000,
                          /*a_stall_limit=*/4});
   const ChanA a = legal_get(0x1000, 3, /*src=*/0);
-  a_out_.sig   = a;
-  a_out_.valid = true;
-  a_in_.ready  = false;
+  a_out_.set_signal(a);
+  a_out_.set_valid();
+  a_in_.unset_ready();
   for (int i = 0; i < 5; ++i) mon_->sample(cyc_++);  // 第 5 个停滞周期越限
   ASSERT_EQ(nviol(), 1u);
   EXPECT_STREQ(last().rule, rule::kAStall);
@@ -517,9 +517,9 @@ TEST_F(MonitorTest, NoAStallViolationWithinLimit) {
   rebuild(WatchdogLimits{/*d_stall_limit=*/64, /*outstanding_limit=*/1000,
                          /*a_stall_limit=*/4});
   const ChanA a = legal_get(0x1000, 3, /*src=*/0);
-  a_out_.sig   = a;
-  a_out_.valid = true;
-  a_in_.ready  = false;
+  a_out_.set_signal(a);
+  a_out_.set_valid();
+  a_in_.unset_ready();
   for (int i = 0; i < 4; ++i) mon_->sample(cyc_++);  // 恰好容忍上限
   EXPECT_EQ(nviol(), 0u);
 }
@@ -532,9 +532,9 @@ TEST_F(MonitorTest, SlaveMayRejectAIndefinitelyWhileSomethingIsOutstanding) {
   fire_a(legal_get(0x1000, 3, /*src=*/0));  // 制造一个在途请求
 
   const ChanA next = legal_get(0x1008, 3, /*src=*/1);
-  a_out_.sig   = next;
-  a_out_.valid = true;
-  a_in_.ready  = false;
+  a_out_.set_signal(next);
+  a_out_.set_valid();
+  a_in_.unset_ready();
   for (int i = 0; i < 50; ++i) mon_->sample(cyc_++);
   EXPECT_EQ(nviol(), 0u);
 }
@@ -546,9 +546,9 @@ TEST_F(MonitorTest, AStallCheckDisabledWhenLimitZero) {
   rebuild(WatchdogLimits{/*d_stall_limit=*/64, /*outstanding_limit=*/1000,
                          /*a_stall_limit=*/0});
   const ChanA a = legal_get(0x1000, 3, /*src=*/0);
-  a_out_.sig   = a;
-  a_out_.valid = true;
-  a_in_.ready  = false;
+  a_out_.set_signal(a);
+  a_out_.set_valid();
+  a_in_.unset_ready();
   // 远超默认门槛 64 的停滞；哨兵生效则一条都不报。
   for (int i = 0; i < 200; ++i) mon_->sample(cyc_++);
   EXPECT_EQ(nviol(), 0u);

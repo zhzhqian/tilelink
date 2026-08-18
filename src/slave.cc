@@ -1,7 +1,7 @@
 #include "tl/slave.h"
 
 #include <cassert>
-#include <cinttypes>  // PRIx64：data_t 是 uint64_t，在别的平台上未必是 unsigned long
+#include <cinttypes> // PRIx64：data_t 是 uint64_t，在别的平台上未必是 unsigned long
 #include <cstdio>
 #include <cstring>
 
@@ -33,7 +33,7 @@ void TlSlave::peek(uint64_t addr, uint8_t *dst, size_t n) const {
 
 void TlSlave::dump_mem(uint64_t addr, size_t n, const char *tag) const {
   const uint64_t w = p_.w;
-  const uint64_t first = addr & ~(w - 1);              // 向下对齐到 beat 起点
+  const uint64_t first = addr & ~(w - 1); // 向下对齐到 beat 起点
   const uint64_t last = (addr + n + w - 1) & ~(w - 1); // 向上对齐到 beat 末端
 
   std::fprintf(stderr,
@@ -197,36 +197,231 @@ void TlSlave::handle_a_chan_req(Txn &req, Rsp &rsp) {
 
   fill_rsp_ack(rsp, req.opcode);
 }
-void TlSlave::tick() {
-  ++cycle_;
 
-  if (D.has_fired()) {
-    D.clear_fire();
-    D.valid = false;
+bool TlSlave::satisfy_req_perm(Grow req, Perm cur, Perm &next, Cap &send) {
+  if (cur == Perm::T) {
+    next = req == Grow::NtoB ? Perm::B : Perm::N;
+    return true;
   }
+  if (req == Grow::NtoB && cur == Perm::B) {
+    next = Perm::N;
+    return true;
+  }
+  if (req == Grow::NtoB) {
+    send = Cap::toB;
+    next = Perm::B;
+  } else {
+    send = Cap::toN;
+    next = Perm::N;
+  }
+  return false;
+}
 
-  A.ready = a_req_q.size() < depth_;
+/* NOTE: caller's reposibility to fill address/opcode...
+ * @target: what perm slave want
+ */
+void TlSlave::make_probe_packets(DataPermContext &pte, Perm target,
+                                 std::vector<ChanB> &pkt_arr) {
+  auto target_m = pte.directory;
+  for (; target_m != 0; target_m &= (target_m - 1)) {
+    ChanB pkt;
+    int m_idx = ffs(target_m) - 1;
+    if (target == Perm::B)
+      pkt.param = static_cast<uint8_t>(Cap::toB);
+    else if (target == Perm::T)
+      pkt.param = static_cast<uint8_t>(Cap::toN);
+    else
+      assert(false);
+    pkt.source = static_cast<uint32_t>(m_idx);
+    pkt_arr.push_back(pkt);
+  }
+}
+
+
+void TlSlave::handle_a_chan_cmd(const ChanA &pkt) {
+  ChanD d_req;
+  auto addr = pkt.address;
+  uint64_t old_data;
+  auto pte = pt.find(addr);
+  Grow req_grow = Grow::NtoB;
+  Perm cur_perm, next_perm, req_perm;
+  Cap send_cap;
+  std::vector<ChanB> pkt_arr;
+  switch (pkt.opcode) {
+  case OpA::AcquireBlock:
+  case OpA::AcquirePerm:
+    req_grow = static_cast<Grow>(pkt.param);
+    req_perm = get_grow_perm(req_grow);
+    read(addr, old_data, 0xff);
+    if (pte == pt.end()) {
+      cur_perm = Perm::T;
+      DataPermCtxPtr pte = std::make_shared<DataPermContext>( addr, 0, Perm::N);
+      pt[addr] = pte;
+    } else {
+      cur_perm = pte->second->p;
+    }
+    fly_req_.req_perm = req_perm;
+    fly_req_.addr = pkt.address;
+    fly_req_.size = pkt.size;
+    fly_req_.denied = false;
+    fly_req_.source = pkt.source;
+    fly_req_.pte = pte->second;
+    fly_req_.state = CohProc::InChanB;
+    fly_req_.probe_masters = 1U << fly_req_.m_id;
+    if (satisfy_req_perm(req_grow, cur_perm, next_perm, send_cap)) {
+      fly_req_.d_op = req_grow == Grow::BtoT ? OpD::GrantData : OpD::Grant;
+      // d_req.param = static_cast<uint8_t>(make_cap_perm(req_perm));
+      // d_req_q.push({cycle_ + latency_n_, d_req});
+    } else {
+
+      fly_req_.b_op = probe_op(cur_perm, req_grow);
+
+      // make_probe_packets(pte->second, next_perm, pkt_arr);
+
+      // find perm in pt, if exist, check it's perm, else,  treat it as trunk
+      // if the perm of data can satisfy master, just push a grant packet to d
+      // channel else, push several probeblock/probeperm to B channel according
+      // to how many master hold the data(use directory), serve on acquire a
+      // time
+      // for (auto b_req : pkt_arr) {
+
+      //   b_req.opcode = probe_op(cur_perm, req_grow);
+      //   b_req.address = addr;
+      //   b_req.size = pkt.size;
+      //   b_req.mask = pkt.mask;
+      //   b_req.source = b_chan_source;
+      //   b_req_q.push({cycle_ + latency_n_, b_req});
+      // }
+    }
+    fly_req_.next_perm = next_perm;
+    fly_req_.probe_cap = send_cap;
+    break;
+  default:
+    d_req_q.push({cycle_ + latency_n_, d_req});
+    break;
+  }
+}
+
+void TlSlave::handle_c_chan_cmd(const ChanC &pkt) {
+  uint32_t m_id = unmap_link(pkt.source);
+  uint32_t m_source = unmap_source(pkt.source);
+  uint64_t data = pkt.data;
+  uint64_t addr = pkt.address;
+  switch (pkt.opcode) {
+  case OpC::ProbeAck:
+    assert(m_source == fly_req_.source);
+    fly_req_.pte.directory &= (1U << m_id);
+    if (fly_req_.pte.directory == (1U << fly_req_.m_id)) {
+      /* probe ok, change perm and so send grant*/
+      fly_req_.d_op = OpD::Grant;
+      fly_req_.state = CohProc::InChanD;
+    }
+    break;
+  case OpC::ProbeAckData:
+    assert(m_source == fly_req_.source);
+    write(addr, data, 0xff);
+    fly_req_.pte.directory &= (1U << m_id);
+    if (fly_req_.pte.directory == (1U << fly_req_.m_id)) {
+      /* probe ok, change perm and so send grant*/
+      fly_req_.d_op = OpD::Grant;
+      fly_req_.state = CohProc::InChanD;
+    } /* only one master can do */
+    break;
+  case OpC::Release:
+    break;
+  case OpC::ReleaseData:
+    write(addr, data, 0xff);
+    /*
+      check pt. if match, modify permission and data
+    */
+  default:
+    break;
+  }
+}
+
+void TlSlave::a_chan_tick() {
+
+  /* only one coherent request can exist */
+  A.set_ready(!fly_req_.valid);
   if (A.fire()) {
-    Txn a_req = A.sig->to_txn();
-    a_req_q.push({cycle_ + latency_n_, a_req});
+    handle_a_chan_cmd(A.get_signal());
+  }
+}
+
+void TlSlave::b_chan_tick() {
+  if (!B.is_valid() && fly_req_.valid && fly_req_.state == CohProc::InChanB &&
+      fly_req_.probe_masters != fly_req_.pte.directory) {
+    auto self_mask = ~(1U << fly_req_.m_id);
+    auto wait_master = fly_req_.pte.directory & self_mask;
+    auto probe_master = wait_master & ~(wait_master - 1);
+
+    assert(fly_req_.probe_masters);
+    fly_req_.probe_masters |= probe_master;
+    B.set_valid();
+    B.signal().address = fly_req_.addr;
+    B.signal().mask = fly_req_.mask;
+    B.signal().opcode = fly_req_.b_op;
+    B.signal().size = fly_req_.size;
+    B.signal().source = 1U << probe_master;
+    B.signal().param = static_cast<uint8_t>(fly_req_.probe_cap);
   }
 
-  if (!a_req_q.empty() && !D.valid) {
-    Rsp rsp;
-    auto a_req_e = a_req_q.front();
+  if (B.has_fired()) {
+    B.clear_fire();
+  }
+}
+
+void TlSlave::c_chan_tick() {
+  C.set_ready();
+  if (C.fire()) {
+    handle_c_chan_cmd(C.get_signal());
+  }
+}
+
+void TlSlave::d_chan_tick() {
+  if (!d_req_q.empty() && !D.is_valid()) {
+    auto a_req_e = d_req_q.front();
     if (a_req_e.timeout <= cycle_) {
-      D.valid = true;
-      a_req_q.pop();
-      handle_a_chan_req(a_req_e.req, rsp);
-      D.sig.from_rsp(rsp);
+      D.set_valid();
+      d_req_q.pop();
+      D.set_signal(a_req_e.req);
+    }
+  } else if (!D.is_valid() && fly_req_.state == CohProc::InChanD) {
+    D.set_valid();
+    D.signal().opcode = fly_req_.d_op;
+    D.signal().corrupt = false;
+    D.signal().denied = fly_req_.denied;
+    D.signal().param = static_cast<uint8_t>(make_cap_perm(fly_req_.req_perm));
+    fly_req_.pte.p = fly_req_.next_perm;
+    D.signal().sink = sc.alloc();
+    if (fly_req_.d_op == OpD::GrantData) {
+      read(fly_req_.addr, D.signal().data, 0xff);
     }
   }
 
-  //   1. 依在途队列余量与 *D.ready 驱动 A.ready（可组合依赖 *A.valid）
-  //   2. 若本周期 A 握手成立，按 opcode
-  //   施加内存副作用、构造响应并排入在途队列，
-  //      到期周期 = cycle + latency_n_（越界地址则构造 denied 响应且不改内存）
-  //   3. 若队首响应已到期，驱动 D.sig / D.valid；被拒则下周期继续 present
+  if (D.has_fired()) {
+    D.clear_fire();
+    D.unset_valid();
+    if (D.get_signal().opcode == fly_req_.d_op) {
+      fly_req_.state = CohProc::InChanE;
+    }
+  }
+}
+void TlSlave::e_chan_tick() {
+  E.set_ready();
+  if (E.fire()) {
+    /* mark coherence handle success */
+    fly_req_.valid = false;
+  }
+}
+
+void TlSlave::tick() {
+  ++cycle_;
+  a_chan_tick();
+  b_chan_tick();
+  c_chan_tick();
+  d_chan_tick();
+  e_chan_tick();
 }
 
 } // namespace tl

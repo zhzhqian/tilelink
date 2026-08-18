@@ -205,13 +205,23 @@ TEST_F(MultiTimingTest, SerializationGuardBudgetRule) {
   // 把设计文档 §8.4 的陷阱钉成用例：形如「第 K 条请求的 a_cycle 早于第 0 条的
   // d_cycle」的串行化守卫，要求 latency_n >= 总请求条数 - 2（下游 A 单通道，
   // 一周期只能握手一次），且 run_until_idle 的 budget >= 总请求条数 × 单条开销。
+  //
+  // §8.4 的公式只算了「A 通道一周期一次握手」这一层，但它隐含假设整条链路真能
+  // 撑住 1 请求/拍。默认配置撑不住，两个瓶颈都得显式放开，否则守卫恒假：
+  //   * cfg.depth（slave 在途表）= 1 时 slave 答完一条才收下一条，请求被完全
+  //     串行成每条 ~latency_n+3 拍（实测 d[3].a_cycle 到 38，而 d[0].d_cycle 才 9）。
+  //     故 depth 必须 >= 总请求条数，同 SequentialSameMasterPipelined。
+  //   * cfg.xbar_a_buf_depth = 1 时 xbar 的寄存转发只能撑 1 请求/**2** 拍
+  //     （受理→下游 present→下游受理→次拍才 pop 出空位），实测 d[3].a_cycle=13。
+  //     深度 2 才能在 pop 的同一拍已有下一条待发，凑满 1 请求/拍。
   constexpr uint32_t kPerMaster = 4;
   constexpr uint32_t kTotal     = 2 * kPerMaster;      // 8，**不是** 4
   constexpr uint32_t kLatency   = kTotal - 2;          // 6：恰好满足守卫
   MultiTbConfig cfg;
   cfg.n_masters = 2;
   cfg.latency_n = kLatency;
-  cfg.depth     = 1;
+  cfg.depth     = kTotal;              // 见上：1 会让守卫恒假
+  cfg.xbar_a_buf_depth = 2;            // 见上：1 只有半速
   build(cfg);
   for (uint32_t i = 0; i < 2; ++i) {
     for (uint32_t k = 0; k < kPerMaster; ++k) {

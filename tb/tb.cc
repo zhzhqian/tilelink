@@ -164,10 +164,10 @@ std::string TlTb::deadlock_report() const {
          " a_size=" + std::to_string(kv.second.size) +
          " issued@cycle " + std::to_string(kv.second.a_cycle) + "\n";
   }
-  s += "  A: valid=" + std::to_string(master_->A.valid ? 1 : 0) +
-       " ready=" + std::to_string(slave_->A.ready ? 1 : 0) + "\n";
-  s += "  D: valid=" + std::to_string(slave_->D.valid ? 1 : 0) +
-       " ready=" + std::to_string(master_->D.ready ? 1 : 0) + "\n";
+  s += "  A: valid=" + std::to_string(master_->A.is_valid() ? 1 : 0) +
+       " ready=" + std::to_string(slave_->A.is_ready() ? 1 : 0) + "\n";
+  s += "  D: valid=" + std::to_string(slave_->D.is_valid() ? 1 : 0) +
+       " ready=" + std::to_string(master_->D.is_ready() ? 1 : 0) + "\n";
   return s;
 }
 
@@ -197,8 +197,8 @@ void TlTb::TearDown() {
         << sb_->pending() << " never completed";
     EXPECT_TRUE(master_->idle()) << "test ended with master not idle\n"
                                 << deadlock_report();
-    EXPECT_FALSE(master_->A.valid) << "test ended with a_valid still high";
-    EXPECT_FALSE(slave_->D.valid) << "test ended with d_valid still high";
+    EXPECT_FALSE(master_->A.is_valid()) << "test ended with a_valid still high";
+    EXPECT_FALSE(slave_->D.is_valid()) << "test ended with d_valid still high";
   }
 
   // 本用例只要失败过——无论失败在用例体的裸断言、还是上面任何一条——都补一份

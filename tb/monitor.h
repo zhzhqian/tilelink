@@ -45,6 +45,21 @@ struct WatchdogLimits {
   uint64_t xbar_d_forward_limit = 512;
   // 义务 11（下游无未答复请求时不得持续拒 A）的容忍周期数。
   uint64_t xbar_a_stall_limit = 256;
+  // ---- TL-C 用（追加到末尾）----
+  // 容忍 master 拉低 b_ready 的连续周期数。注意 §9.2 只允许 master 推迟
+  // ProbeAck 的**发出**（有在途自愿 Release 时），不接受 Probe 本身无豁免。
+  uint64_t b_stall_limit = 64;
+  // Probe 握手到匹配 ProbeAck{,Data} 握手的周期上限。豁免：同 line 有在途
+  // 自愿 Release 时 ProbeAck 合法推迟到 ReleaseAck 之后（§9.2 Release 条）。
+  uint64_t probeack_limit = 256;
+  // Grant{,Data} 握手到匹配 GrantAck 握手的周期上限。无豁免。
+  uint64_t grantack_limit = 256;
+  // Release{,Data} 握手到匹配 ReleaseAck 握手的周期上限。无豁免。
+  uint64_t releaseack_limit = 256;
+  // ---- TL-C 的 xbar 转发看门狗（追加到末尾）----
+  uint64_t xbar_b_forward_limit = 512;  // 下游 B 握手到出现在上游
+  uint64_t xbar_c_forward_limit = 512;  // 上游 C 握手到出现在下游
+  uint64_t xbar_e_forward_limit = 512;  // 上游 E 握手到出现在下游
 };
 
 class TlMonitor {
@@ -63,6 +78,11 @@ class TlMonitor {
   // attach 只记下端口地址；对侧 ready 是在 sample() 时才读的，所以 attach 与
   // bind 的先后无所谓。但两者都必须在第一次 sample() 之前完成。
   void attach(const OutPort<ChanA>& a, const OutPort<ChanD>& d);
+
+  // TL-C 链路的额外三通道。level == C 时必须在第一次 sample() 前调用；
+  // level < C 时不要调用（保持 nullptr，sample 据此跳过 B/C/E 检查）。
+  void attach_c(const OutPort<ChanB>& b, const OutPort<ChanC>& c,
+                const OutPort<ChanE>& e);
 
   // 在 master.tick() 与 slave.tick() 之后调用。
   void sample(uint64_t cycle);
@@ -86,6 +106,9 @@ class TlMonitor {
  private:
   void check_a(uint64_t cycle, const ChanA& s);
   void check_d(uint64_t cycle, const ChanD& s);
+  void check_b(uint64_t cycle, const ChanB& s);
+  void check_c(uint64_t cycle, const ChanC& s);
+  void check_e(uint64_t cycle, const ChanE& s);
 
   // wave_[begin, size()) 的格式化。waveform() 与 waveform_full() 只差 begin；
   // end 恒为 size()，故刻意不做成两参数——没人需要中间那一段窗口。
@@ -94,8 +117,34 @@ class TlMonitor {
   LinkParams p_;
   const OutPort<ChanA>* a_ = nullptr;
   const OutPort<ChanD>* d_ = nullptr;
+  const OutPort<ChanB>* b_ = nullptr;
+  const OutPort<ChanC>* c_ = nullptr;
+  const OutPort<ChanE>* e_ = nullptr;
   std::vector<Violation> v_;
   std::unordered_map<uint32_t, Outstanding> out_;
+
+  // TL-C 在途表。三通道各一张，key 即该通道的匹配标识（§6.4）：
+  //   probe   —— (source, address)，B 的请求由 C 的 ProbeAck 应答
+  //   grant   —— sink，D 的 Grant{,Data} 由 E 的 GrantAck 应答
+  //   release —— c_source，C 的自愿 Release 由 D 的 ReleaseAck 应答
+  struct ProbeOut {
+    uint8_t  size;
+    uint64_t b_cycle;
+    bool     stall_reported = false;
+  };
+  struct GrantOut {
+    uint64_t d_cycle;
+    bool     stall_reported = false;
+  };
+  struct ReleaseOut {
+    uint8_t  size;
+    uint64_t address;
+    uint64_t c_cycle;
+    bool     stall_reported = false;
+  };
+  std::unordered_map<uint64_t, ProbeOut> out_probe_;    // (source << 32) | address
+  std::unordered_map<uint32_t, GrantOut> out_grant_;    // d_sink
+  std::unordered_map<uint32_t, ReleaseOut> out_rel_;    // c_source
 
   WatchdogLimits w_;
   bool     d_stalling_       = false;
@@ -104,6 +153,9 @@ class TlMonitor {
   bool     a_stalling_       = false;
   bool     a_stall_reported_ = false;
   uint64_t a_stall_start_    = 0;
+  bool     b_stalling_       = false;
+  bool     b_stall_reported_ = false;
+  uint64_t b_stall_start_    = 0;
   bool     have_last_cycle_  = false;
   uint64_t last_cycle_       = 0;
 
@@ -112,6 +164,13 @@ class TlMonitor {
     bool     a_valid, a_ready, d_valid, d_ready;
     ChanA    a;
     ChanD    d;
+    // TL-C 三通道快照。level < C 时保持默认（valid=false），waveform 不打印。
+    bool  b_valid = false, b_ready = false;
+    bool  c_valid = false, c_ready = false;
+    bool  e_valid = false, e_ready = false;
+    ChanB b{};
+    ChanC c{};
+    ChanE e{};
   };
   std::vector<Beat> wave_;   // 全量，不设上限（内存边界见设计文档 §11）
 };

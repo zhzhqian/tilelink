@@ -1,0 +1,18 @@
+# 只开能抓 bug 的族，不开 readability-*/modernize-* 这类风格族——
+# 风格由 code review 管，clang-tidy 14 的风格检查噪音远大于收益。
+Checks: >
+  bugprone-*,
+  clang-analyzer-*,
+  concurrency-*,
+  performance-*,
+  portability-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-suspicious-stringview-data-usage,
+  -performance-avoid-endl
+WarningsAsErrors: ''
+# compile_commands.json 里是绝对路径，别用 ^ 锚定，否则所有项目头文件都被压住。
+HeaderFilterRegex: '/(include|src|tb|test)/'
+CheckOptions:
+  # 项目把 assert() 当验证策略用，别把 assert 体判成副作用/死代码。
+  - key: bugprone-assert-side-effect.AssertMacros
+    value: 'assert'

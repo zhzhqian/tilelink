@@ -23,7 +23,7 @@ class StubSlaveTest : public ::testing::Test {
     s_ = std::make_unique<TlStubSlave>(p_);
     bind(a_out_, s_->A);
     bind(s_->D, d_in_);
-    d_in_.ready = true;                  // 默认永远收得下
+    d_in_.set_ready();                  // 默认永远收得下
   }
 
   ChanA legal_get(uint64_t addr, uint8_t size, uint32_t src = 0) const {
@@ -58,10 +58,10 @@ TEST_F(StubSlaveTest, AReadyFollowsThePattern) {
   p.k    = 3;
   s_->set_a_ready_pattern(p);
 
-  a_out_.valid = false;
+  a_out_.unset_valid();
   for (int i = 0; i < 9; ++i) {
     tick();
-    EXPECT_EQ(s_->A.ready, (i % 3) == 0) << "cycle " << i;
+    EXPECT_EQ(s_->A.is_ready(), (i % 3) == 0) << "cycle " << i;
   }
 }
 
@@ -69,18 +69,18 @@ TEST_F(StubSlaveTest, NeverReadyMeansAReadyStaysLow) {
   ReadyPattern p;
   p.kind = ReadyPattern::Never;
   s_->set_a_ready_pattern(p);
-  a_out_.sig   = legal_get(0x1000, 3);
-  a_out_.valid = true;
+  a_out_.set_signal(legal_get(0x1000, 3));
+  a_out_.set_valid();
   for (int i = 0; i < 20; ++i) {
     tick();
-    EXPECT_FALSE(s_->A.ready);
+    EXPECT_FALSE(s_->A.is_ready());
   }
   EXPECT_TRUE(s_->accepted().empty());
 }
 
 TEST_F(StubSlaveTest, AcceptedRequestsAreRecorded) {
-  a_out_.sig   = legal_get(0x1000, 3, /*src=*/5);
-  a_out_.valid = true;
+  a_out_.set_signal(legal_get(0x1000, 3, /*src=*/5));
+  a_out_.set_valid();
   tick();
   ASSERT_EQ(s_->accepted().size(), 1u);
   EXPECT_EQ(s_->accepted()[0].source, 5u);
@@ -91,8 +91,8 @@ TEST_F(StubSlaveTest, RejectedRequestsAreNotRecorded) {
   ReadyPattern p;
   p.kind = ReadyPattern::Never;
   s_->set_a_ready_pattern(p);
-  a_out_.sig   = legal_get(0x1000, 3);
-  a_out_.valid = true;
+  a_out_.set_signal(legal_get(0x1000, 3));
+  a_out_.set_valid();
   tick();
   EXPECT_TRUE(s_->accepted().empty());
 }
@@ -101,40 +101,40 @@ TEST_F(StubSlaveTest, AutoRespondZeroLatencyAnswersInTheSameCycle) {
   // §4.2："a TL-UL-conforming slave interface may have connected d_valid and
   // d_ready to a_valid and a_ready respectively"
   s_->set_auto_respond(0);
-  a_out_.sig   = legal_get(0x1000, 3, /*src=*/2);
-  a_out_.valid = true;
+  a_out_.set_signal(legal_get(0x1000, 3, /*src=*/2));
+  a_out_.set_valid();
   tick();
-  EXPECT_TRUE(s_->A.ready);
-  ASSERT_TRUE(s_->D.valid) << "N=0 时响应必须与请求同周期出现";
-  EXPECT_EQ(s_->D.sig.opcode, OpD::AccessAckData);
-  EXPECT_EQ(s_->D.sig.source, 2u);
-  EXPECT_EQ(s_->D.sig.size, 3);
+  EXPECT_TRUE(s_->A.is_ready());
+  ASSERT_TRUE(s_->D.is_valid()) << "N=0 时响应必须与请求同周期出现";
+  EXPECT_EQ(s_->D.get_signal().opcode, OpD::AccessAckData);
+  EXPECT_EQ(s_->D.get_signal().source, 2u);
+  EXPECT_EQ(s_->D.get_signal().size, 3);
 }
 
 TEST_F(StubSlaveTest, AutoRespondHonoursLatency) {
   for (uint32_t n : {0u, 1u, 2u, 5u}) {
     SetUp();  // 重建
     s_->set_auto_respond(n);
-    a_out_.sig   = legal_get(0x1000, 3, /*src=*/0);
-    a_out_.valid = true;
+    a_out_.set_signal(legal_get(0x1000, 3, /*src=*/0));
+    a_out_.set_valid();
     tick();                       // 周期 0：请求被接受
-    a_out_.valid = false;
+    a_out_.unset_valid();
     SCOPED_TRACE("latency_n=" + std::to_string(n));
     for (uint32_t i = 0; i < n; ++i) {
-      EXPECT_FALSE(s_->D.valid) << "响应早于 latency_n 出现（第 " << i << " 拍）";
+      EXPECT_FALSE(s_->D.is_valid()) << "响应早于 latency_n 出现（第 " << i << " 拍）";
       tick();
     }
-    EXPECT_TRUE(s_->D.valid);
+    EXPECT_TRUE(s_->D.is_valid());
   }
 }
 
 TEST_F(StubSlaveTest, AutoRespondPairsOpcodesPerTable15) {
   s_->set_auto_respond(0);
-  a_out_.sig   = legal_put(0x1000, 3, 0x1122334455667788ull, 1);
-  a_out_.valid = true;
+  a_out_.set_signal(legal_put(0x1000, 3, 0x1122334455667788ull, 1));
+  a_out_.set_valid();
   tick();
-  ASSERT_TRUE(s_->D.valid);
-  EXPECT_EQ(s_->D.sig.opcode, OpD::AccessAck);  // Put* -> AccessAck
+  ASSERT_TRUE(s_->D.is_valid());
+  EXPECT_EQ(s_->D.get_signal().opcode, OpD::AccessAck);  // Put* -> AccessAck
 }
 
 // auto_respond 之前硬编码 `Get ? AccessAckData : AccessAck`，那会把一条 Intent
@@ -150,13 +150,13 @@ TEST_F(StubSlaveTest, AutoRespondPairsAtomicWithAccessAckData) {
   a.source  = 5;
   a.data    = 1;
   a.mask    = active_mask(p_, 0x1000, 2);
-  a_out_.sig   = a;
-  a_out_.valid = true;
+  a_out_.set_signal(a);
+  a_out_.set_valid();
   tick();
-  ASSERT_TRUE(s_->D.valid);
-  EXPECT_EQ(s_->D.sig.opcode, OpD::AccessAckData);  // Table 21
-  EXPECT_EQ(s_->D.sig.size,   2);
-  EXPECT_EQ(s_->D.sig.source, 5u);
+  ASSERT_TRUE(s_->D.is_valid());
+  EXPECT_EQ(s_->D.get_signal().opcode, OpD::AccessAckData);  // Table 21
+  EXPECT_EQ(s_->D.get_signal().size,   2);
+  EXPECT_EQ(s_->D.get_signal().source, 5u);
 }
 
 TEST_F(StubSlaveTest, AutoRespondPairsIntentWithHintAck) {
@@ -168,56 +168,56 @@ TEST_F(StubSlaveTest, AutoRespondPairsIntentWithHintAck) {
   a.size    = 3;
   a.source  = 6;
   a.mask    = active_mask(p_, 0x1008, 3);
-  a_out_.sig   = a;
-  a_out_.valid = true;
+  a_out_.set_signal(a);
+  a_out_.set_valid();
   tick();
-  ASSERT_TRUE(s_->D.valid);
-  EXPECT_EQ(s_->D.sig.opcode, OpD::HintAck);  // Table 21：Intent -> HintAck
-  EXPECT_EQ(s_->D.sig.size,   3);             // Table 28 回声
-  EXPECT_EQ(s_->D.sig.source, 6u);
-  EXPECT_EQ(s_->D.sig.param,  0);             // Table 28 恒 0
+  ASSERT_TRUE(s_->D.is_valid());
+  EXPECT_EQ(s_->D.get_signal().opcode, OpD::HintAck);  // Table 21：Intent -> HintAck
+  EXPECT_EQ(s_->D.get_signal().size,   3);             // Table 28 回声
+  EXPECT_EQ(s_->D.get_signal().source, 6u);
+  EXPECT_EQ(s_->D.get_signal().param,  0);             // Table 28 恒 0
 }
 
 TEST_F(StubSlaveTest, AutoRespondEchoesSourceAndSize) {
   s_->set_auto_respond(1);
-  a_out_.sig   = legal_get(0x1004, 2, /*src=*/9);
-  a_out_.valid = true;
+  a_out_.set_signal(legal_get(0x1004, 2, /*src=*/9));
+  a_out_.set_valid();
   tick();
-  a_out_.valid = false;
+  a_out_.unset_valid();
   tick();
-  ASSERT_TRUE(s_->D.valid);
-  EXPECT_EQ(s_->D.sig.source, 9u);  // §6.4 回声
-  EXPECT_EQ(s_->D.sig.size, 2);     // §7.2.4/5 回声
-  EXPECT_EQ(s_->D.sig.param, 0);    // Table 19/20 恒 0
+  ASSERT_TRUE(s_->D.is_valid());
+  EXPECT_EQ(s_->D.get_signal().source, 9u);  // §6.4 回声
+  EXPECT_EQ(s_->D.get_signal().size, 2);     // §7.2.4/5 回声
+  EXPECT_EQ(s_->D.get_signal().param, 0);    // Table 19/20 恒 0
 }
 
 TEST_F(StubSlaveTest, AutoRespondHoldsDBeatUntilAccepted) {
   // §5 rule 2："Agents must eventually present all beats of a received message"
   s_->set_auto_respond(0);
-  d_in_.ready  = false;                // master 拒收
-  a_out_.sig   = legal_get(0x1000, 3);
-  a_out_.valid = true;
+  d_in_.unset_ready();                // master 拒收
+  a_out_.set_signal(legal_get(0x1000, 3));
+  a_out_.set_valid();
   tick();
-  a_out_.valid = false;
-  ASSERT_TRUE(s_->D.valid);
-  const ChanD held = s_->D.sig;
+  a_out_.unset_valid();
+  ASSERT_TRUE(s_->D.is_valid());
+  const ChanD held = s_->D.get_signal();
   for (int i = 0; i < 10; ++i) {
     tick();
-    EXPECT_TRUE(s_->D.valid) << "被拒后必须继续 present";
-    EXPECT_EQ(s_->D.sig.source, held.source);
-    EXPECT_EQ(s_->D.sig.opcode, held.opcode);
+    EXPECT_TRUE(s_->D.is_valid()) << "被拒后必须继续 present";
+    EXPECT_EQ(s_->D.get_signal().source, held.source);
+    EXPECT_EQ(s_->D.get_signal().opcode, held.opcode);
   }
   // 接受的那一拍，d_valid 必须**仍然为高**——握手要求两者同拍同高，而 monitor
   // 正是在 slave.tick() 之后以 `d_valid && *d_ready` 判定握手的。
   // 若这里断言 EXPECT_FALSE，就把"pop 早一拍"的 bug 固化成了规格：那种实现下
   // monitor 永远观测不到 D 握手。
-  d_in_.ready = true;
+  d_in_.set_ready();
   tick();
-  EXPECT_TRUE(s_->D.valid) << "被接受的那一拍 d_valid 必须仍为高";
+  EXPECT_TRUE(s_->D.is_valid()) << "被接受的那一拍 d_valid 必须仍为高";
 
   // 下一拍才落下（队列已空）。
   tick();
-  EXPECT_FALSE(s_->D.valid) << "被接受之后的下一拍应当撤下";
+  EXPECT_FALSE(s_->D.is_valid()) << "被接受之后的下一拍应当撤下";
 }
 
 TEST_F(StubSlaveTest, DHandshakeIsObservableToAMonitorUnderBackpressure) {
@@ -225,17 +225,17 @@ TEST_F(StubSlaveTest, DHandshakeIsObservableToAMonitorUnderBackpressure) {
   // 延后拉高才暴露。断言的是握手能被**外部观测者**看到——即某一拍上
   // d_valid 与 d_ready 同时为高，这正是 TlMonitor 的判据。
   s_->set_auto_respond(0);
-  d_in_.ready  = false;
-  a_out_.sig   = legal_get(0x1000, 3);
-  a_out_.valid = true;
+  d_in_.unset_ready();
+  a_out_.set_signal(legal_get(0x1000, 3));
+  a_out_.set_valid();
   tick();
-  a_out_.valid = false;
+  a_out_.unset_valid();
 
   int handshakes = 0;
   for (int i = 0; i < 6; ++i) {
-    if (i == 3) d_in_.ready = true;      // 第 3 拍才收
+    if (i == 3) d_in_.set_ready();      // 第 3 拍才收
     tick();
-    if (s_->D.valid && d_in_.ready) ++handshakes;
+    if (s_->D.is_valid() && d_in_.is_ready()) ++handshakes;
   }
   EXPECT_EQ(handshakes, 1) << "背压下 D 握手必须恰好被观测到一次";
 }
@@ -249,32 +249,32 @@ TEST_F(StubSlaveTest, ManualDriveDInjectsArbitraryValues) {
   bad.size   = 1;
   s_->drive_d(bad, true);
   tick();
-  ASSERT_TRUE(s_->D.valid);
-  EXPECT_EQ(static_cast<uint8_t>(s_->D.sig.opcode), 4);
-  EXPECT_EQ(s_->D.sig.param, 3);
-  EXPECT_EQ(s_->D.sig.source, 7u);
+  ASSERT_TRUE(s_->D.is_valid());
+  EXPECT_EQ(static_cast<uint8_t>(s_->D.get_signal().opcode), 4);
+  EXPECT_EQ(s_->D.get_signal().param, 3);
+  EXPECT_EQ(s_->D.get_signal().source, 7u);
 }
 
 TEST_F(StubSlaveTest, ManualDriveDCanBeRetracted) {
   // §4.1：被拒后下一周期撤回 valid 是合法的
   s_->drive_d(ChanD{}, true);
   tick();
-  EXPECT_TRUE(s_->D.valid);
+  EXPECT_TRUE(s_->D.is_valid());
   s_->drive_d(ChanD{}, false);
   tick();
-  EXPECT_FALSE(s_->D.valid);
+  EXPECT_FALSE(s_->D.is_valid());
 }
 
 TEST_F(StubSlaveTest, AReadyCanBeMadeToDependOnAValid) {
   // §4.1："It is acceptable for a receiver to drive ready in response to valid"
   s_->set_a_ready_only_when_valid(true);
-  a_out_.valid = false;
+  a_out_.unset_valid();
   tick();
-  EXPECT_FALSE(s_->A.ready) << "无请求时不应拉高 ready";
-  a_out_.sig   = legal_get(0x1000, 3);
-  a_out_.valid = true;
+  EXPECT_FALSE(s_->A.is_ready()) << "无请求时不应拉高 ready";
+  a_out_.set_signal(legal_get(0x1000, 3));
+  a_out_.set_valid();
   tick();
-  EXPECT_TRUE(s_->A.ready);
+  EXPECT_TRUE(s_->A.is_ready());
 }
 
 // ---- stub master 单独测：手工扮演 slave 侧的端口 ----
@@ -290,7 +290,7 @@ class StubMasterTest : public ::testing::Test {
     m_ = std::make_unique<TlStubMaster>(p_);
     bind(m_->A, a_in_);
     bind(d_out_, m_->D);
-    a_in_.ready = true;
+    a_in_.set_ready();
   }
 
   ChanA legal_get(uint64_t addr, uint8_t size, uint32_t src = 0) const {
@@ -317,13 +317,13 @@ class StubMasterTest : public ::testing::Test {
 };
 
 TEST_F(StubMasterTest, DriveATakesEffectOnTheNextTick) {
-  EXPECT_FALSE(m_->A.valid);
+  EXPECT_FALSE(m_->A.is_valid());
   m_->drive_a(legal_get(0x1000, 3, /*src=*/4), true);
-  EXPECT_FALSE(m_->A.valid) << "drive_a 不应立即改变端口";
+  EXPECT_FALSE(m_->A.is_valid()) << "drive_a 不应立即改变端口";
   tick();
-  EXPECT_TRUE(m_->A.valid);
-  EXPECT_EQ(m_->A.sig.source, 4u);
-  EXPECT_EQ(m_->A.sig.address, 0x1000ull);
+  EXPECT_TRUE(m_->A.is_valid());
+  EXPECT_EQ(m_->A.get_signal().source, 4u);
+  EXPECT_EQ(m_->A.get_signal().address, 0x1000ull);
 }
 
 TEST_F(StubMasterTest, DrivenBeatPersistsUntilChanged) {
@@ -331,8 +331,8 @@ TEST_F(StubMasterTest, DrivenBeatPersistsUntilChanged) {
   m_->drive_a(legal_get(0x1000, 3), true);
   for (int i = 0; i < 5; ++i) {
     tick();
-    EXPECT_TRUE(m_->A.valid);
-    EXPECT_EQ(m_->A.sig.address, 0x1000ull);
+    EXPECT_TRUE(m_->A.is_valid());
+    EXPECT_EQ(m_->A.get_signal().address, 0x1000ull);
   }
 }
 
@@ -340,15 +340,15 @@ TEST_F(StubMasterTest, ValidCanBeRetracted) {
   // §4.1：TileLink 的 valid **不是** irrevocable，被拒后下一周期可撤回
   m_->drive_a(legal_get(0x1000, 3), true);
   tick();
-  EXPECT_TRUE(m_->A.valid);
+  EXPECT_TRUE(m_->A.is_valid());
   m_->drive_a(ChanA{}, false);
   tick();
-  EXPECT_FALSE(m_->A.valid);
+  EXPECT_FALSE(m_->A.is_valid());
 }
 
 TEST_F(StubMasterTest, AFiredLastCycleReflectsTheHandshake) {
   m_->drive_a(legal_get(0x1000, 3), true);
-  a_in_.ready = true;
+  a_in_.set_ready();
   tick();                                 // 本拍才开始驱动 valid
   EXPECT_FALSE(m_->a_fired_last_cycle()) << "上一拍还没驱动 valid";
   tick();
@@ -357,7 +357,7 @@ TEST_F(StubMasterTest, AFiredLastCycleReflectsTheHandshake) {
 
 TEST_F(StubMasterTest, AFiredIsFalseWhenRejected) {
   m_->drive_a(legal_get(0x1000, 3), true);
-  a_in_.ready = false;
+  a_in_.unset_ready();
   tick();
   tick();
   EXPECT_FALSE(m_->a_fired_last_cycle());
@@ -370,7 +370,7 @@ TEST_F(StubMasterTest, DReadyFollowsThePattern) {
   m_->set_d_ready_pattern(p);
   for (int i = 0; i < 12; ++i) {
     tick();
-    EXPECT_EQ(m_->D.ready, (i % 4) == 0) << "cycle " << i;
+    EXPECT_EQ(m_->D.is_ready(), (i % 4) == 0) << "cycle " << i;
   }
 }
 
@@ -380,10 +380,10 @@ TEST_F(StubMasterTest, CapturedRecordsAcceptedResponses) {
   r.source = 6;
   r.size   = 3;
   r.data   = 0xfeedfacecafebeefull;
-  d_out_.sig   = r;
-  d_out_.valid = true;
+  d_out_.set_signal(r);
+  d_out_.set_valid();
   tick();                       // 本拍 m_ 把 D.ready 拉高
-  ASSERT_TRUE(m_->D.ready);
+  ASSERT_TRUE(m_->D.is_ready());
   tick();                       // 下一拍开头检测到上周期的握手
   ASSERT_EQ(m_->captured().size(), 1u);
   EXPECT_EQ(m_->captured()[0].source, 6u);
@@ -394,8 +394,8 @@ TEST_F(StubMasterTest, RejectedResponsesAreNotCaptured) {
   ReadyPattern p;
   p.kind = ReadyPattern::Never;
   m_->set_d_ready_pattern(p);
-  d_out_.sig.opcode = OpD::AccessAck;
-  d_out_.valid      = true;
+  d_out_.signal().opcode = OpD::AccessAck;
+  d_out_.set_valid();
   for (int i = 0; i < 10; ++i) tick();
   EXPECT_TRUE(m_->captured().empty());
 }
@@ -405,8 +405,8 @@ TEST_F(StubMasterTest, DReadyNeverDependsOnAValid) {
   // stub 的 d_ready 只由 pattern 决定，与 A 侧无关——这条守的是别把它写歪。
   m_->drive_a(legal_get(0x1000, 3), true);
   tick();
-  ASSERT_TRUE(m_->A.valid);
-  EXPECT_TRUE(m_->D.ready) << "d_ready 不得因 a_valid 为高而拉低";
+  ASSERT_TRUE(m_->A.is_valid());
+  EXPECT_TRUE(m_->D.is_ready()) << "d_ready 不得因 a_valid 为高而拉低";
 }
 
 // ---- StubTb：两个 stub 对接 + monitor ----
@@ -415,10 +415,10 @@ class StubTbSelfTest : public StubTb {};
 
 TEST_F(StubTbSelfTest, BuildWiresBothDirections) {
   build();
-  ASSERT_NE(s_->A.sig, nullptr);
-  ASSERT_NE(m_->A.ready, nullptr);
-  ASSERT_NE(m_->D.sig, nullptr);
-  ASSERT_NE(s_->D.ready, nullptr);
+  ASSERT_TRUE(s_->A.is_bound());
+  ASSERT_TRUE(m_->A.is_bound());
+  ASSERT_TRUE(m_->D.is_bound());
+  ASSERT_TRUE(s_->D.is_bound());
 }
 
 TEST_F(StubTbSelfTest, LegalTrafficProducesNoViolations) {

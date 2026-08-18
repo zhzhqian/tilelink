@@ -196,7 +196,7 @@ TEST_P(SlaveUnderDStallTest, SlaveRePresentsUntilTheMasterAccepts) {
   int rejected_cycles = 0;
   for (uint32_t i = 0; i < 4 * k + 20; ++i) {
     run(1);
-    if (s_->D.valid && !m_->D.ready) ++rejected_cycles;
+    if (s_->D.is_valid() && !m_->D.is_ready()) ++rejected_cycles;
   }
   if (k > 1) {
     EXPECT_GT(rejected_cycles, 0)

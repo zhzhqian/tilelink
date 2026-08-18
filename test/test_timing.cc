@@ -22,10 +22,10 @@ TEST_F(TimingTest, ZeroLatencySlaveRespondsInTheSameCycle) {
 
   m_->tick();                 // master 驱动 A.valid、D.ready
   s_->tick();                 // slave 组合地算出 A.ready 与 D.valid
-  EXPECT_TRUE(m_->A.valid);
-  EXPECT_TRUE(s_->A.ready);
-  EXPECT_TRUE(s_->D.valid) << "N=0 时响应必须与请求同周期";
-  EXPECT_TRUE(m_->D.ready);
+  EXPECT_TRUE(m_->A.is_valid());
+  EXPECT_TRUE(s_->A.is_ready());
+  EXPECT_TRUE(s_->D.is_valid()) << "N=0 时响应必须与请求同周期";
+  EXPECT_TRUE(m_->D.is_ready());
   mon_->sample(0);
   EXPECT_EQ(nviol(), 0u) << report();
 }
@@ -74,11 +74,11 @@ TEST_F(TimingTest, AReadyMayDependOnAValid) {
   s_->set_auto_respond(1);
 
   run(3);                                   // 无请求：ready 应保持低
-  EXPECT_FALSE(s_->A.ready);
+  EXPECT_FALSE(s_->A.is_ready());
 
   m_->drive_a(legal_get(0x1000, 3, /*src=*/0), true);
   run(1);
-  EXPECT_TRUE(s_->A.ready);
+  EXPECT_TRUE(s_->A.is_ready());
   ASSERT_EQ(s_->accepted().size(), 1u);
   m_->drive_a(ChanA{}, false);
   run(5);
@@ -128,7 +128,7 @@ TEST_F(TimingTest, SlaveRePresentsARejectedDBeat) {
   int rejected_cycles = 0;
   for (int i = 0; i < 12; ++i) {
     run(1);
-    if (s_->D.valid && !m_->D.ready) ++rejected_cycles;
+    if (s_->D.is_valid() && !m_->D.is_ready()) ++rejected_cycles;
   }
   EXPECT_GT(rejected_cycles, 0)
       << "D beat 从未被拒，本用例没有测到重新 present 的路径\n" << report();

@@ -130,7 +130,7 @@ TEST_F(StubXbarTest, StallAForeverKeepsReadyLow) {
   drive_a(0, legal_get(0x1000, 3, 1), true);
   for (int i = 0; i < 10; ++i) {
     run(1);
-    EXPECT_FALSE(xbar_->up_a(0).ready) << "cycle " << cycle();
+    EXPECT_FALSE(xbar_->up_a(0).is_ready()) << "cycle " << cycle();
   }
   EXPECT_TRUE(s_->accepted().empty());
   expect_violations_ = true;
@@ -145,7 +145,7 @@ TEST_F(StubXbarTest, PortLayerFiredObligations) {
   EXPECT_TRUE(m_[0]->a_fired_last_cycle());
 
   // (b) D 侧重新 present：master 的 d_ready 第一拍必拒（EveryK offset=1），
-  // xbar 必须保持 up_d.valid 直到被接受（§5 rule 2 的 tb 侧镜像）。
+  // xbar 必须保持 up_d.is_valid() 直到被接受（§5 rule 2 的 tb 侧镜像）。
   build();
   ReadyPattern rp;
   rp.kind   = ReadyPattern::EveryK;
@@ -157,7 +157,7 @@ TEST_F(StubXbarTest, PortLayerFiredObligations) {
   bool saw_reject = false;
   for (int i = 0; i < 30 && m_[0]->captured().empty(); ++i) {
     run(1);
-    if (xbar_->up_d(0).valid && !m_[0]->D.ready) saw_reject = true;
+    if (xbar_->up_d(0).is_valid() && !m_[0]->D.is_ready()) saw_reject = true;
   }
   EXPECT_TRUE(saw_reject) << "第一拍拒收未发生，重新 present 路径未被走到";
   ASSERT_EQ(m_[0]->captured().size(), 1u);

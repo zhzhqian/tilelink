@@ -33,18 +33,18 @@ std::string wave_line(uint64_t cycle, const Masters& ms, Xbar& xbar, Slave& sl) 
   for (uint32_t i = 0; i < n; ++i) {
     char col[64];
     std::snprintf(col, sizeof col, "L%u:%d%d/%d%d ", i,
-                  ms[i]->A.valid ? 1 : 0, xbar.up_a(i).ready ? 1 : 0,
-                  xbar.up_d(i).valid ? 1 : 0, ms[i]->D.ready ? 1 : 0);
+                  ms[i]->A.is_valid() ? 1 : 0, xbar.up_a(i).is_ready() ? 1 : 0,
+                  xbar.up_d(i).is_valid() ? 1 : 0, ms[i]->D.is_ready() ? 1 : 0);
     line += col;
-    if (ms[i]->A.valid) line += "a" + dec(ms[i]->A.sig.source) + " ";
-    if (xbar.up_d(i).valid) line += "d" + dec(xbar.up_d(i).sig.source) + " ";
+    if (ms[i]->A.is_valid()) line += "a" + dec(ms[i]->A.get_signal().source) + " ";
+    if (xbar.up_d(i).is_valid()) line += "d" + dec(xbar.up_d(i).get_signal().source) + " ";
   }
   char col[96];
-  std::snprintf(col, sizeof col, "| dn:%d%d/%d%d ", xbar.A.valid ? 1 : 0,
-                sl.A.ready ? 1 : 0, sl.D.valid ? 1 : 0, xbar.D.ready ? 1 : 0);
+  std::snprintf(col, sizeof col, "| dn:%d%d/%d%d ", xbar.A.is_valid() ? 1 : 0,
+                sl.A.is_ready() ? 1 : 0, sl.D.is_valid() ? 1 : 0, xbar.D.is_ready() ? 1 : 0);
   line += col;
-  if (xbar.A.valid) line += "a" + dec(xbar.A.sig.source) + " ";
-  if (sl.D.valid) line += "d" + dec(sl.D.sig.source) + " ";
+  if (xbar.A.is_valid()) line += "a" + dec(xbar.A.get_signal().source) + " ";
+  if (sl.D.is_valid()) line += "d" + dec(sl.D.get_signal().source) + " ";
   return line;
 }
 
@@ -177,12 +177,12 @@ void MultiMasterTb::run(uint64_t cycles) {
       if (push_fifo_[i].empty()) continue;  // 事务层无对应条目：tb 直驱端口才会
       const size_t idx = push_fifo_[i].front();
       push_fifo_[i].pop_front();
-      src_to_idx_[i][masters_[i]->A.sig.source] = idx;
+      src_to_idx_[i][masters_[i]->A.get_signal().source] = idx;
     }
 
     // ---- 下游 A 握手：scoreboard 的串行化点（§7.2）----
     if (xbar_->A.has_fired()) {
-      const uint32_t ds   = xbar_->A.sig.source;
+      const uint32_t ds   = xbar_->A.get_signal().source;
       const uint32_t link = TlXbarChecker::decode_link(up_, ds);
       const uint32_t src  = TlXbarChecker::decode_source(up_, ds);
       if (link < cfg_.n_masters) {
@@ -258,15 +258,15 @@ std::string MultiMasterTb::deadlock_report() const {
   s += "  xbar idle=" + dec(xbar_->idle() ? 1 : 0) +
        " scoreboard_pending=" + dec(sb_->pending()) + "\n";
   for (uint32_t i = 0; i < cfg_.n_masters; ++i) {
-    s += "  L" + dec(i) + " A: valid=" + dec(masters_[i]->A.valid ? 1 : 0) +
-         " ready=" + dec(xbar_->up_a(i).ready ? 1 : 0) +
-         "  D: valid=" + dec(xbar_->up_d(i).valid ? 1 : 0) +
-         " ready=" + dec(masters_[i]->D.ready ? 1 : 0) + "\n";
+    s += "  L" + dec(i) + " A: valid=" + dec(masters_[i]->A.is_valid() ? 1 : 0) +
+         " ready=" + dec(xbar_->up_a(i).is_ready() ? 1 : 0) +
+         "  D: valid=" + dec(xbar_->up_d(i).is_valid() ? 1 : 0) +
+         " ready=" + dec(masters_[i]->D.is_ready() ? 1 : 0) + "\n";
   }
-  s += "  dn A: valid=" + dec(xbar_->A.valid ? 1 : 0) +
-       " ready=" + dec(slave_->A.ready ? 1 : 0) +
-       "  D: valid=" + dec(slave_->D.valid ? 1 : 0) +
-       " ready=" + dec(xbar_->D.ready ? 1 : 0) + "\n";
+  s += "  dn A: valid=" + dec(xbar_->A.is_valid() ? 1 : 0) +
+       " ready=" + dec(slave_->A.is_ready() ? 1 : 0) +
+       "  D: valid=" + dec(slave_->D.is_valid() ? 1 : 0) +
+       " ready=" + dec(xbar_->D.is_ready() ? 1 : 0) + "\n";
   return s;
 }
 
@@ -313,11 +313,11 @@ void MultiMasterTb::TearDown() {
     }
     EXPECT_TRUE(xbar_->idle()) << "xbar not idle\n" << deadlock_report();
     for (uint32_t i = 0; i < cfg_.n_masters; ++i) {
-      EXPECT_FALSE(masters_[i]->A.valid) << "L" << i << " a_valid still high";
-      EXPECT_FALSE(xbar_->up_d(i).valid) << "L" << i << " d_valid still high";
+      EXPECT_FALSE(masters_[i]->A.is_valid()) << "L" << i << " a_valid still high";
+      EXPECT_FALSE(xbar_->up_d(i).is_valid()) << "L" << i << " d_valid still high";
     }
-    EXPECT_FALSE(xbar_->A.valid) << "downstream a_valid still high";
-    EXPECT_FALSE(slave_->D.valid) << "downstream d_valid still high";
+    EXPECT_FALSE(xbar_->A.is_valid()) << "downstream a_valid still high";
+    EXPECT_FALSE(slave_->D.is_valid()) << "downstream d_valid still high";
   }
   if (::testing::Test::HasFailure()) {
     std::cout << "\n" << waveform();

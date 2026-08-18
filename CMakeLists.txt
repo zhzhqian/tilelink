@@ -60,6 +60,12 @@ if(TL_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
+# 静态检查默认关闭（全量跑一遍明显拖慢构建），需要时 -DTL_TIDY=ON。
+option(TL_TIDY "构建时对本项目 target 跑 clang-tidy（配置见 .clang-tidy）" OFF)
+if(TL_TIDY)
+  find_program(TL_CLANG_TIDY_EXE NAMES clang-tidy REQUIRED)
+endif()
+
 # GoogleTest：优先系统包，回退到 FetchContent（需要网络）
 find_package(GTest QUIET)
 if(NOT GTest_FOUND)
@@ -88,6 +94,17 @@ function(tl_private_warnings target)
   endif()
 endfunction()
 
+# clang-tidy 同理只挂本项目 target：googletest 源码过不了我们的 bugprone-* 族，
+# 扫它只会得到上千条无法处置的噪音。
+function(tl_private_tidy target)
+  if(TL_TIDY)
+    get_target_property(type ${target} TYPE)
+    if(NOT type STREQUAL "INTERFACE_LIBRARY")
+      set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${TL_CLANG_TIDY_EXE}")
+    endif()
+  endif()
+endfunction()
+
 # DUT：开发者实现体。Task 8 之前 src/ 为空，故用 GLOB 容忍缺失。
 file(GLOB TL_DUT_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc)
 if(TL_DUT_SRCS)
@@ -98,6 +115,7 @@ else()
   target_include_directories(tl INTERFACE include)
 endif()
 tl_private_warnings(tl)
+tl_private_tidy(tl)
 
 # testbench 验证组件
 file(GLOB TL_TB_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tb/*.cc)
@@ -117,11 +135,13 @@ else()
   target_link_libraries(tltb INTERFACE tl ${TL_GTEST})
 endif()
 tl_private_warnings(tltb)
+tl_private_tidy(tltb)
 
 file(GLOB TL_TEST_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/*.cc)
 add_executable(tl_tests ${TL_TEST_SRCS})
 target_link_libraries(tl_tests PRIVATE tltb ${TL_GTEST_MAIN})
 tl_private_warnings(tl_tests)
+tl_private_tidy(tl_tests)
 
 include(GoogleTest)
 # POST_BUILD 模式下发现超时会把刚链接好的二进制删掉，变成一次没有可调试产物的

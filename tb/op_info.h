@@ -54,11 +54,11 @@ inline constexpr AOpInfo kAInfo[8] = {
   /*3*/ {"LogData", Level::UH, true,  3, nullptr,               OpD::AccessAckData},
   /*4*/ {"Get",     Level::UL, false, 0, rule::kACorruptGet,    OpD::AccessAckData},
   /*5*/ {"Intent",  Level::UH, false, 1, rule::kACorruptIntent, OpD::HintAck},
-  // TL-C 两行：level 已足以让本轮判 opcode 6/7 非法，其余字段是占位。
-  // response 尤其**不可当真**——AcquireBlock 的响应是 Grant / GrantData，而
-  // OpD 里还没有这两个枚举子可填。test_op_info.cc 因此只对这两行断言 level。
-  /*6*/ {"AcqBlock", Level::C, false, 0, nullptr,               OpD::AccessAck},
-  /*7*/ {"AcqPerm",  Level::C, false, 0, nullptr,               OpD::AccessAck},
+  // Acquire 的 param ∈ Grow（0..2）。response 列只放得下单一值：Table 30 里
+  // AcquireBlock 的响应集是 {Grant, GrantData} 两个（有/无数据），此处填
+  // GrantData，monitor 的配对检查对 AcquireBlock 必须两个都接受（§9.3.7/8）。
+  /*6*/ {"AcqBlock", Level::C, false, 2, rule::kACorruptAcquire, OpD::GrantData},
+  /*7*/ {"AcqPerm",  Level::C, false, 2, rule::kACorruptAcquire, OpD::Grant},
 };
 
 inline constexpr DOpInfo kDInfo[8] = {
@@ -66,10 +66,52 @@ inline constexpr DOpInfo kDInfo[8] = {
   /*1*/ {"AckDat",  Level::UL,   true,  0, nullptr},
   /*2*/ {"HintAck", Level::UH,   false, 0, rule::kDCorruptHintAck},
   /*3*/ {"-",       Level::None, false, 0, nullptr},  // Table 13：D 无 opcode 3
-  /*4*/ {"Grant",   Level::C,    false, 0, nullptr},
-  /*5*/ {"GrntDat", Level::C,    true,  0, nullptr},
-  /*6*/ {"RelAck",  Level::C,    false, 0, nullptr},
+  // Grant/GrantData 的 d_param ∈ Cap（0..2，2-bit 域）；denied 时 d_param 忽略
+  // （§9.3.7），故 monitor 对 denied 的 Grant 不查 param 范围。
+  /*4*/ {"Grant",   Level::C,    false, 2, rule::kDCorruptGrant},
+  /*5*/ {"GrntDat", Level::C,    true,  2, nullptr},
+  /*6*/ {"RelAck",  Level::C,    false, 0, rule::kDCorruptReleaseAck},
   /*7*/ {"-",       Level::None, false, 0, nullptr},  // Table 13：D 无 opcode 7
+};
+
+// B / C 通道（TL-C only）。E 无 opcode 域（Table 10），不需要表。
+// response 列不存在：B/C 的配对是权限语义（Probe→ProbeAck{,Data}、
+// Release→ReleaseAck），由 monitor 的配对逻辑直接表达，不走 OpInfo。
+struct BOpInfo {
+  const char* name;          // 长度须 <= 8
+  Level       level;
+  bool        carries_data;  // 恒 false——§9.5 的转发用法不覆盖（设计文档 §2.2）
+  uint8_t     param_max;     // param ∈ Cap（0..2）
+};
+
+struct COpInfo {
+  const char* name;
+  Level       level;
+  bool        carries_data;  // ProbeAckData / ReleaseData 为 true
+  uint8_t     param_max;     // param ∈ Prune ∪ Report（0..5）
+  const char* corrupt_rule;  // !carries_data 时 c_corrupt 必须 0 的违规规则
+};
+
+inline constexpr BOpInfo kBInfo[8] = {
+  /*0..5*/ {"-", Level::None, false, 0},
+          {"-", Level::None, false, 0},
+          {"-", Level::None, false, 0},
+          {"-", Level::None, false, 0},
+          {"-", Level::None, false, 0},
+          {"-", Level::None, false, 0},
+  /*6*/ {"ProbeBlk", Level::C, false, 2},
+  /*7*/ {"ProbePrm", Level::C, false, 2},
+};
+
+inline constexpr COpInfo kCInfo[8] = {
+  /*0..3*/ {"-", Level::None, false, 0, nullptr},
+          {"-", Level::None, false, 0, nullptr},
+          {"-", Level::None, false, 0, nullptr},
+          {"-", Level::None, false, 0, nullptr},
+  /*4*/ {"ProbeAck",  Level::C, false, 5, rule::kCCorruptNoData},
+  /*5*/ {"ProbeAckD", Level::C, true,  5, nullptr},
+  /*6*/ {"Release",   Level::C, false, 5, rule::kCCorruptNoData},
+  /*7*/ {"ReleaseD",  Level::C, true,  5, nullptr},
 };
 
 }  // namespace tl

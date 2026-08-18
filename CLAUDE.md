@@ -10,8 +10,9 @@ TileLink 的 cycle-accurate C++ 模型，最终服务于 CPU simulator。
 
 conformance level 由 `LinkParams::level` 门控（`Level{UL, UH, C, None}`，默认 `UL`）：
 **TL-UL** 与 **TL-UH 的 Atomic + Hint** 全部完成（testbench + DUT）；
-多 master / crossbar 的 testbench 已交付，**`TlXbar` 的 DUT 待实现**（`src/xbar.cc`）；
-TL-UH 的 burst 与 TL-C 尚未开始。
+多 master / crossbar 全部完成（含 `TlXbar` DUT）；
+**TL-C 的 testbench 已交付**（B/C/E 三通道 + coh checker + 122 条用例，见「当前状态」），
+C DUT（master 权限表 / xbar B/C/E / manager directory）待开发者实现；TL-UH 的 burst 尚未开始。
 
 项目采用**测试先行（TDD）**：testbench 与全部用例先写好，DUT 由开发者填。这条分工边界是硬约定：
 
@@ -31,6 +32,9 @@ DUT 有 bug，而不是去改 `test/` 让它变绿——那等于删掉规格。
 - `docs/superpowers/specs/2026-08-05-tl-uh-atomic-hint-design.md` / `plans/...-part{1,2}.md` —— TL-UH Atomic + Hint 轮
 - `docs/superpowers/specs/2026-08-10-multi-master-xbar-design.md` / `plans/...-part{1,2}.md` —— 多 master + crossbar 轮（本轮）
 - `docs/tilelink-messages.md` —— 按通道的消息分类与强制响应配对表
+- `docs/tilelink-signal-mapping.md` —— 每条消息 → 通道信号的逐字段映射（Must be /
+  Reserved / Ignored 三种约束的区别、param 的四套编码、`Chan*` 结构与 spec 信号的对应、
+  spec 自身的 12 处错误）
 
 ## 构建与测试
 
@@ -72,9 +76,10 @@ TL_WAVE_DIR=/tmp/w ctest   # 改落盘目录
 | 来源 | 段 |
 |---|---|
 | 3 个 multi fixture（`MultiMasterTb` / `StubXbarTb` / `RealXbarStubTb`） | 跨 link 紧凑图（一行一拍，定位「第几拍开始不对」）+ 每条 link 的完整信号图 + 下游那份 |
+| 3 个 C fixture（`MultiCTb` / `StubCTb` / `RealXbarStubCTb`，`tb/multi_c_tb.h`） | 同上，但紧凑图是**五通道**（a/b/c/d/e 各 valid+ready）——少一列都会丢掉 Probe/GrantAck 的时序线索 |
 | 4 个单 link fixture（`TlTb` / `StubTb` / `RealMasterStubSlaveTb` / `StubMasterRealSlaveTb`） | 只有一段 `完整信号图`。单 link 下紧凑图是它的真子集，加了只是噪音 |
 
-`TL_WAVE=all` 全跑约 240 份，不是 423 份——423 条里有 183 条根本不经过这 7 个 fixture
+`TL_WAVE=all` 全跑约 360 份，不是 545 份——545 条里有 183 条根本不经过这 10 个 fixture
 （`MonitorTest` 56、`ScoreboardTest` 25、`StubSlaveTest` 15 等直接测组件），没有周期数据
 可转储。别去找那 183 个「丢失」的文件。
 
@@ -99,26 +104,30 @@ sanitizer 那轮的波形不会被普通构建覆盖。
 
 ### 当前状态
 
-**多 master + crossbar 轮：testbench 与用例已交付，`TlXbar` 的 DUT 待实现。
-基线是 367 绿 + 56 红（总 423）。**
+**TL-C 轮 testbench 已交付（2026-08-12 实测）：基线 545 条 = 482 绿 + 63 红。**
+红的 63 条全部带 C 功能 suite 前缀（依赖未实现的 C DUT，TDD 预期态）；
+绿名单外多一条红都是回归。
 
 ```bash
-cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 截至 2026-08-11：367/423
-ctest 2>&1 | grep 'Failed' | grep -cvE 'Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure'  # 期望 0
+cmake --build build --target check
+cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 期望 482 passed / 63 failed / 545
+# 红名单判据：失败的必须全部落在 C 功能 suite 内（不带 --output-on-failure）
+cd build && ctest 2>&1 | grep 'Failed' | grep -cvE 'COps|CPerm|CProbe|CContention|CReleaseRace|CBackpressure|CTiming'   # 期望 0
 ```
 
-**上面第二条必须用不带 `--output-on-failure` 的 `ctest`。** 两个判据要的 flag 恰好相反，
-别统一：sanitizer 那条**必须**加（不加则 grep 结构上恒为 0，见下），而这条**必须**不加——
-加了会得到误导性的 55，因为 gtest 会把 `EXPECT_TRUE` 的失败正文也打出来，其中的裸
-`Failed` 行不带测试名，前缀过滤匹配不上。
+设计规格：`docs/superpowers/specs/2026-08-11-tl-c-design.md`（范围决定 D1–D9、
+tick 契约扩展、directory 状态机、用例清单、规则速查都在里面）。
+绿组（checker 负向自检，不依赖 C DUT）：`StubCTest` / `CohCheckerTest` / `CCheckerTest`。
+红组（依赖 C DUT）：`COpsTest` / `CPermTest` / `CProbeTest` / `CContentionTest` /
+`CReleaseRaceTest` / `CBackpressureTest` / `CTimingTest`。
 
-红的判据：**失败项全部匹配 `Xbar|MultiMaster|MultiTiming|MultiFairness|MultiBackpressure`
-前缀**（gtest suite 名），即 `test/test_multi_*.cc` 的全部用例。红的形态是
-`run_until_idle` 超预算 + 死锁报告 + `XBAR_A_STALL` 噪音——这是 TDD 的预期状态。
-开发者按 `include/tl/xbar.h` 的 12 条实现义务填完 `src/xbar.cc` 后，基线改回
-「全绿 423/423，任何一条红都是回归」。
+**实现者先读 spec §6 的 DUT 义务与 §7.5 推出的事务契约**：pushed Acquire 的
+done() 项来自 Grant{,Data}；pushed Get/Put/Atomic/Hint 一律原样上线 A 通道
+（§9.4：manager 先 Probe 回收权限再服务），scoreboard 的 apply 点仍是下游 A
+握手。红组用例全部按这个契约写，偏离它会让绿组判据失效。
 
-历史判据不要再用：TL-UH 期间的 `grep -vE 'Atomic|Hint'`（292 绿 + 24 红）已结束。
+历史判据不要再用：多 master 轮的 `grep -cvE 'Xbar|MultiMaster|...'`（367 绿 + 56 红）、
+TL-UH 轮的 `grep -vE 'Atomic|Hint'`（292 绿 + 24 红）、xbar 轮的 423/423 全绿都已结束。
 
 红了先按上面的分工边界定位：**默认假设是 DUT 有 bug**，不要改 `test/` 让它变绿。
 唯一的例外是能证明该断言**对任何合规 DUT 都不可能满足**——`test_atomic.cc` 的串行化
@@ -195,23 +204,51 @@ cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j \
 `StubMasterTest` fixture）也必须履行对端义务：接收侧调 `fire()`，发送侧 `has_fired()` + `clear_fire()`，
 只设 `ready` / `valid` 是"半个对端"，会把协议卡死。
 
+**端口成员一律通过访问器读写，不要直接碰 `sig` / `valid` / `ready` / `fired`。** 两侧各有一套，
+按"谁驱动"分：
+
+| | 发送侧 `OutPort`（驱动 sig/valid） | 接收侧 `InPort`（驱动 ready） |
+|---|---|---|
+| 驱动 | `set_signal(s)`、`signal().字段 = ...`、`set_valid()` / `unset_valid()` / `set_valid(b)` | `set_ready()` / `unset_ready()` / `set_ready(b)` |
+| 读自身 | `is_valid()` | `is_ready()` |
+| 读对侧 | `is_ready()` | `is_valid()`、`get_signal()` |
+| 握手 | `has_fired()`、`clear_fire()` | `fire()`、`has_fired()` |
+| 接线 | `is_bound()` | `is_bound()` |
+
+四条要点：
+
+1. **写用 `signal()`，读用 `get_signal()`**（后者返回 `const&`）。没有 `signal() const` 重载——
+   于是 diff 里出现 `signal()` 就一定是写。
+2. **未 bind 的端口读对侧会 assert**（具名诊断，不是段错误）。tb 里有意"只接一半"的可选通道
+   （level < C 时不接 B/C/E）必须先问 `is_bound()`，见 `tb/stub_slave.cc` 的 C/E 守卫。
+3. **`clear_fire()` 只在发送侧**。`InPort` 没有它：谁 present 谁退休，两侧各退休一次会把同一个
+   beat 算作两次握手。
+4. 唯一的例外是 `bind()` 自身与 `test/test_port.cc` 的两个接线自检用例——它们断言的就是那四根
+   指针本身，`is_bound()` 只看其中一根，表达不出"每一根都为空"。
+
 ### testbench 组件与职责切分
 
-- **`tb/monitor.{h,cc}` `TlMonitor`** —— 常驻协议 checker，20 条不变式，每条对应 `namespace tl::rule` 里一个
+- **`tb/monitor.{h,cc}` `TlMonitor`** —— 常驻协议 checker，每 link 的线级不变式，每条对应 `namespace tl::rule` 里一个
   具名常量（规则文本以稳定短 id 开头，便于测试精确比对）。违规记入 `violations()`，不在内部 `ADD_FAILURE`。
-  同时维护 32 周期终端波形 + 全量落盘（`waveform()` / `waveform_full()`）与三个前进性看门狗（`WatchdogLimits`：`d_stall_limit`、
-  `outstanding_limit`、`a_stall_limit`）。
+  同时维护 32 周期终端波形 + 全量落盘（`waveform()` / `waveform_full()`）与前进性看门狗（`WatchdogLimits`：
+  `d_stall_limit`、`outstanding_limit`、`a_stall_limit`；TL-C 追加 `b_stall_limit`、`probeack_limit`、`grantack_limit`、
+  `releaseack_limit`、`xbar_b/c/e_forward_limit`，**追加到末尾**）。`attach_c()` 挂上 B/C/E 三口后检查 C 级规则
+  （opcode/param/echo/source-sink 唯一性，规则文本见 `tb/rules.h`）。
   两条结构性规则（同周期 `ready`→`valid` 组合路径、payload 在 `ready` 拉低同周期改变）**无法采样观测**，由
   tick 契约保证，monitor 不假装覆盖。另有一条**故意不检测**：`valid` 保持性——TileLink 的 `valid` 可撤回
   （§4.1/§5.1），按 AXI 习惯断言会把合法实现判红。
+- **`tb/coh_checker.{h,cc}` `TlCohChecker`**（TL-C 新增）—— 权限参考模型 checker：per-line × per-master 的
+  {N,B,T} 参考表按线上握手折算，查权限迁移合法性、INV-P1/P2、§9.2 序列化四条、GrantData 新鲜度
+  （`COH_*` 规则族，设计文档 §7.1）。`perm_of(m, line)` 是测试可读的参考权限视图。
 - **`tb/scoreboard.{h,cc}` `TlScoreboard`** —— 参考内存模型，只管数据正确性；协议合法性归 monitor。失配记入
-  `mismatches()`（同样不自行 `ADD_FAILURE`，否则它自己的负向单测无法验证）。
+  `mismatches()`（同样不自行 `ADD_FAILURE`，否则它自己的负向单测无法验证）。TL-C 追加 `apply_writeback()`：
+  ProbeAckData/ReleaseData 下游握手时把脏 line 折算进参考内存。
 - **`tb/stub_master.{h,cc}` / `tb/stub_slave.{h,cc}`** —— 信号级驱动，可注入任意组合**包括非法值**，是 checker
   负向自检的前提（未经负向验证的 checker 等于没有）。
 - **`tb/ready_pattern.{h,cc}` `ReadyPattern` / `ReadyGen`** —— 背压激励，**testbench-only**。两个 DUT 类不得有任何
   测试专用旋钮（曾把 `ReadyPattern` / `set_max_outstanding` 放进 DUT，已作为设计错误修正）。同 seed 必然同序列。
 
-### 七个 fixture，按「谁被测、谁施压」选
+### 十个 fixture，按「谁被测、谁施压」选
 
 单 link（`tb/tb.h`、`tb/stub_tb.h`）：
 
@@ -229,6 +266,14 @@ cmake -S . -B build-asan -DTL_SANITIZE=ON && cmake --build build-asan -j \
 | `MultiMasterTb` | N 真 master + 真 xbar + 真 slave + (N+1) monitor + checker + scoreboard | 功能、并发、背压、时序、quiescent 前进性 | 依赖 xbar DUT |
 | `StubXbarTb` | N stub master + stub xbar + stub slave | xbar checker 的负向自检，可注入任意非法 xbar 行为 | **全绿** |
 | `RealXbarStubTb` | N stub master + 真 xbar + stub slave | 给真 xbar 施加任意上/下游背压；唯一能触发 xbar「D beat 被拒后重新 present」的手段 | 依赖 xbar DUT |
+
+TL-C（`tb/multi_c_tb.h`，TL-C 轮加入；全部带 coh checker，除 `RealXbarStubCTb`——脚本化片段流会让权限参考表误报）：
+
+| fixture | 组成 | 用途 | 终态 |
+|---|---|---|---|
+| `MultiCTb` | N 真 caching master + 真 xbar + 真 manager + (N+1) monitor + xbar checker + coh checker + scoreboard | C 功能、权限迁移、竞争、Release 撞车、时序、quiescent | 依赖 C DUT |
+| `StubCTb` | N stub master + stub xbar + stub manager + 全部 checker | coh/monitor/xbar checker 的 C 规则负向自检 | **全绿** |
+| `RealXbarStubCTb` | N stub master + 真 xbar + stub manager | 真 xbar 的 B/C/E 路由与背压；唯一能触发 xbar「B/C/E beat 被拒后重新 present」的手段 | 依赖 xbar C 扩展 |
 
 `TlTb::TearDown()` 是兜底网：自动断言无违规、master `idle()`、两侧无悬空 `valid`，并在失败时补一份波形。
 负向用例置 `expect_violations_ = true` 关掉它。`run_until_idle(budget, expect_timeout)` 的第二个参数用于故意

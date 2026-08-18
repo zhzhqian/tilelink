@@ -102,17 +102,20 @@ TEST_F(MultiMasterTest, SingleMasterPutPartialRoundTrip) {
 
   const uint8_t init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
   poke(0x1000, init, 8);
-  // 只写 lane 1 与 lane 4
+  // 只写 lane 1 与 lane 4。lane i 取 data 的 LE 第 i 字节 —— 约定由
+  // OpsTest.PutPartialDataHonorsMask（test_ops.cc）钉死，那里
+  // mask=0xA5 / data=0xF0E0D0C0B0A09080 期望 lane{0,2,5,7} 得到 {80,A0,D0,F0}。
+  // 0xAABBCCDDEEFF0011 的 LE 字节序是 {11,00,FF,EE,DD,CC,BB,AA}。
   push(0, mk_put_partial(0x1000, 0x12, 0xAABBCCDDEEFF0011ull));
   ASSERT_TRUE(run_until_idle(64));
 
   uint8_t out[8];
   peek8(0x1000, out);
-  EXPECT_EQ(out[0], 0x11);  // 未写
-  EXPECT_EQ(out[1], 0x11);  // 写了（data 的 lane 1 = 0x11）
+  EXPECT_EQ(out[0], 0x11);  // 未写（init[0] 恰也是 0x11）
+  EXPECT_EQ(out[1], 0x00);  // 写了（data 的 lane 1 = LE 字节 1 = 0x00，init 是 0x22）
   EXPECT_EQ(out[2], 0x33);
   EXPECT_EQ(out[3], 0x44);
-  EXPECT_EQ(out[4], 0xEE);  // 写了（data 的 lane 4 = 0xEE）
+  EXPECT_EQ(out[4], 0xDD);  // 写了（data 的 lane 4 = LE 字节 4 = 0xDD，init 是 0x55）
   EXPECT_EQ(out[5], 0x66);
 }
 
@@ -445,11 +448,18 @@ TEST_F(MultiMasterTest, GetSizeVariantsThroughXbar) {
   ASSERT_TRUE(run_until_idle(300));
   ASSERT_EQ(masters_[0]->done().size(), 3u);
   ASSERT_EQ(masters_[1]->done().size(), 2u);
-  EXPECT_EQ(masters_[0]->done()[0].data & 0xFF, 0x01u);
-  EXPECT_EQ(masters_[0]->done()[1].data & 0xFF, 0x02u);
-  EXPECT_EQ(masters_[1]->done()[0].data & 0xFFFF, 0x0403u);
-  EXPECT_EQ(masters_[1]->done()[1].data & 0xFFFFFFFF, 0x08070605u);
-  EXPECT_EQ(masters_[0]->done()[2].data, 0x100F0E0D0C0B0A09ull);
+  // 子 beat 的返回数据**按地址就位**，不右对齐到 lane 0：地址 A 的字节落在
+  // lane (A & (w-1))，非 active lane 是 don't-care（§4.6）。约定由
+  // OpsTest.GetNarrowerThanBusIgnoresInactiveLanes 钉死（那里用 mask_lanes()
+  // 只比 active lane，0x1004/size=2 的数据在 lane 4..7）。故下面每条只读自己的
+  // active lane，先移位再取宽度。
+  EXPECT_EQ(masters_[0]->done()[0].data & 0xFF, 0x01u);           // 0x1000 -> lane 0
+  EXPECT_EQ((masters_[0]->done()[1].data >> 8) & 0xFF, 0x02u);    // 0x1001 -> lane 1
+  EXPECT_EQ((masters_[1]->done()[0].data >> 16) & 0xFFFF,
+            0x0403u);                                            // 0x1002 -> lane 2..3
+  EXPECT_EQ((masters_[1]->done()[1].data >> 32) & 0xFFFFFFFF,
+            0x08070605u);                                        // 0x1004 -> lane 4..7
+  EXPECT_EQ(masters_[0]->done()[2].data, 0x100F0E0D0C0B0A09ull);  // 0x1008 -> 全 8 lane
 }
 
 TEST_F(MultiMasterTest, TwoMastersInterleavedPushOrder) {
@@ -478,11 +488,11 @@ TEST_F(MultiMasterTest, XbarIdleAfterAllDone) {
   EXPECT_TRUE(xbar_->idle());
   for (uint32_t i = 0; i < 2; ++i) {
     EXPECT_TRUE(masters_[i]->idle());
-    EXPECT_FALSE(masters_[i]->A.valid);
-    EXPECT_FALSE(xbar_->up_d(i).valid);
+    EXPECT_FALSE(masters_[i]->A.is_valid());
+    EXPECT_FALSE(xbar_->up_d(i).is_valid());
   }
-  EXPECT_FALSE(xbar_->A.valid);
-  EXPECT_FALSE(slave_->D.valid);
+  EXPECT_FALSE(xbar_->A.is_valid());
+  EXPECT_FALSE(slave_->D.is_valid());
 }
 
 TEST_F(MultiMasterTest, PokePreloadVisibleToAllMasters) {

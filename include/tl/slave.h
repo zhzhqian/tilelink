@@ -7,6 +7,7 @@
 
 #include "tl/port.h"
 #include "tl/types.h"
+#include <unordered_map>
 
 namespace tl {
 
@@ -83,12 +84,62 @@ namespace tl {
 //     TlMaster::push()（主动发起侧），不加在接收侧。
 //     这与「stub_master 手写 valid && ready 导致真 slave 被误判违反 §5 rule 2」
 //     是同一类事故：接收侧的过度防御会把测试基础设施本身变成故障源。
+//
+// ---- TL-C 追加：本类升级为 coherence manager（设计文档 §6.2）----
+// 12. directory：per-line { per-master Perm(N/B/T), dirty, backing data }。
+//     Probe 单播的 b_source 取自 directory 中该 holder 的 Acquire source
+//     （重映射后值，设计文档 §4.1）。
+// 13. §9.2 序列化四条：有 pending ProbeAck 不发 Grant；Grant 后未收 GrantAck
+//     不发 Probe；有 pending GrantAck 不发 Probe；Probe 未收 ProbeAck 不再发
+//     同 line Probe。per-line 状态机：Idle → ProbeSent → 收齐 ack → GrantSent
+//     → 收 GrantAck → Idle。
+// 14. 撞车收纳（§9.2 Figure 30，设计文档 §5.3）：不得因同 line 有在途 Acquire
+//     事务而无限期拒收自愿 Release；必须接受被 Release 超越的 ProbeAck；
+//     ReleaseData 的脏数据可用于回应原始 Acquire，但 Grant 仍须等齐 ProbeAck。
+// 15. AcquirePerm 恒回 Grant（不得 GrantData）；ProbePerm 只应收 ProbeAck
+//     （收到 ProbeAckData 是 master 违规，报违规归 monitor/checker，manager
+//     不得崩）；denied 的 Grant：d_param 忽略、权限不变（§9.3.7）。
+// 16. §9.4 隐式 cap：C 链路上的 Get/Put*/Atomic/Hint 先 Probe 再服务——Get 前
+//     把脏持有者探到 B（脏数据回写后服务）；Put*/Atomic 前探到 N（设计文档
+//     §2.3 的采纳项）。
+// 17. C 通道按 opcode 分流 source（设计文档 §4.2）：ProbeAck{,Data} 的 source
+//     echo 自 B，用于匹配在途 Probe；Release{,Data} 的 source 是 master 本地
+//     新分配的，按新请求处理。两者数值可相撞（§6.4 允许），必须先按 opcode
+//     分流再各自匹配。
+// 18. **绝不能因非法 B/C/E 消息 assert**（取向同义务 11：接收侧不做过度防御，
+//     交 monitor / checker 报违规）。
 
-struct ReqList {
+struct BChanReqList {
   uint64_t timeout;
-  Txn req;
+  ChanB req;
 };
+
+struct DChanReqList {
+  uint64_t timeout;
+  ChanD req;
+};
+
 class TlSlave {
+  struct InflyReq {
+    InflyReq() {}
+    bool valid;
+    bool denied;
+    uint32_t m_id;
+    // uint64_t data;
+    uint64_t addr;
+    uint8_t size;
+    mask_t mask;
+    uint32_t source;
+    uint8_t probe_masters;
+    DataPermCtxPtr pte;
+    Perm req_perm, next_perm;
+    Cap probe_cap;
+
+    OpB b_op;
+    OpD d_op;
+    CohProc state;
+  };
+
 public:
   // 低于此宽度的 atomic 一律 denied。
   //
@@ -104,10 +155,25 @@ public:
 
   InPort<ChanA> A;
   OutPort<ChanD> D;
-
+  // TL-C 端口（level < C 时保持未 bind）。B：发送 Probe（寄存化生成，最早
+  // 触发事件下一拍）；C：接收 ProbeAck{,Data} / Release{,Data}（组合侧接收，
+  // 同 A）；E：接收 GrantAck（同 C）。
+  OutPort<ChanB> B;
+  InPort<ChanC> C;
+  InPort<ChanE> E;
+  InflyReq fly_req_;
   // 绕过协议直接读写内存，用于预置初值与结果核对。
   void poke(uint64_t addr, const uint8_t *src, size_t n);
   void peek(uint64_t addr, uint8_t *dst, size_t n) const;
+  void a_chan_tick();
+  void b_chan_tick();
+  void c_chan_tick();
+  void d_chan_tick();
+  void e_chan_tick();
+
+  void handle_a_chan_cmd(const ChanA &pkt);
+  void handle_c_chan_cmd(const ChanC &pkt);
+  void handle_e_chan_cmd(ChanE &pkt);
 
   // 调试辅助：把 [addr, addr + n) 覆盖到的 beat 按行打印到 stderr。
   // const 且无副作用，不改变任何协议行为，所以不算「测试专用旋钮」——
@@ -136,8 +202,8 @@ public:
   bool handle_arith_op(uint64_t op_a, uint64_t op_b, uint64_t &res,
                        uint8_t mask, uint32_t size, AriOp subop);
 
-  bool handle_log_op(uint64_t op_a, uint64_t op_b, uint64_t &res,
-                     uint8_t mask, uint32_t size,  LogOp subop);
+  bool handle_log_op(uint64_t op_a, uint64_t op_b, uint64_t &res, uint8_t mask,
+                     uint32_t size, LogOp subop);
   void fill_rsp_ack(Rsp &rsp, OpA op) {
     switch (op) {
     case OpA::Get:
@@ -158,27 +224,27 @@ public:
     }
   }
   bool is_arith_op_valid(uint8_t op) {
-    switch(static_cast<AriOp>(op)) {
-      case AriOp::MIN:
-      case AriOp::MAX:
-      case AriOp::MINU:
-      case AriOp::MAXU:
-      case AriOp::ADD:
-        return true;
-      default:
-        return false;
+    switch (static_cast<AriOp>(op)) {
+    case AriOp::MIN:
+    case AriOp::MAX:
+    case AriOp::MINU:
+    case AriOp::MAXU:
+    case AriOp::ADD:
+      return true;
+    default:
+      return false;
     }
   }
 
   bool is_logic_op_valid(uint8_t op) {
-    switch(static_cast<LogOp>(op)) {
-      case LogOp::XOR:
-      case LogOp::OR:
-      case LogOp::AND:
-      case LogOp::SWAP:
-        return true;
-      default:
-        return false;
+    switch (static_cast<LogOp>(op)) {
+    case LogOp::XOR:
+    case LogOp::OR:
+    case LogOp::AND:
+    case LogOp::SWAP:
+      return true;
+    default:
+      return false;
     }
   }
 
@@ -190,9 +256,11 @@ public:
     case (AriOp::MAX):
       return static_cast<T>(op1 > op2 ? op1 : op2);
     case (AriOp::MINU):
-      return static_cast<T>(static_cast<UT>(op1) < static_cast<UT>(op2) ? op1 : op2);
+      return static_cast<T>(static_cast<UT>(op1) < static_cast<UT>(op2) ? op1
+                                                                        : op2);
     case (AriOp::MAXU):
-      return static_cast<T>(static_cast<UT>(op1) > static_cast<UT>(op2) ? op1 : op2);
+      return static_cast<T>(static_cast<UT>(op1) > static_cast<UT>(op2) ? op1
+                                                                        : op2);
     case (AriOp::ADD):
       return static_cast<T>(op1 + op2);
     default:
@@ -223,11 +291,38 @@ private:
   uint32_t depth_;
   uint64_t cycle_ = 0;
   std::vector<uint8_t> mem_;
-  std::queue<ReqList> a_req_q;
+  std::queue<BChanReqList> b_req_q;
+  std::queue<DChanReqList> d_req_q;
+  uint32_t b_chan_source;
+  std::unordered_map<uint64_t, DataPermCtxPtr> pt;
+  source_ctr sc;
+
+  std::unordered_map<uint64_t, uint8_t> directory;
+
+  // 重映射公式（义务 9）。私有：testbench 侧的 checker 必须自己实现一份，
+  // 不得调用这里——参考模型与 DUT 共用实现等于让被测者自己出考卷（设计文档
+  // §6.1）。
+  uint32_t map_source(uint32_t link_id, uint32_t up_source) const {
+    return (link_id << p_.o) | up_source;
+  }
+  uint32_t unmap_link(uint32_t down_source) const {
+    return down_source >> p_.o;
+  }
+  uint32_t unmap_source(uint32_t down_source) const {
+    return down_source & ((1u << p_.o) - 1u);
+  }
+  bool satisfy_req_perm(Grow req, Perm cur, Perm &next, Cap &send);
+  void make_probe_packets(DataPermContext &pte, Perm target,
+                          std::vector<ChanB> &pkt_arr);
 
   // TODO(impl): 以下状态需要实现者补齐——
   //   * 在途队列（FIFO）：{ChanD 预构造响应, ready_cycle}
   //   * 当前正在 present 的 D beat（被拒后需保持/重新 present）
+  //   * TL-C：directory（义务 12）、per-line 事务状态机（义务 13）、
+  //     在途 Probe 表 {sink-less：(重映射 source, address) -> 期望 ack 数}、
+  //     在途 Grant 表 {d_sink -> line}（义务 13 的 GrantAck 等待）、
+  //     sink 空闲池（值域 [0, 2^i)）、B 输出寄存（寄存化生成）、
+  //     撞车收纳的 Release/ProbeAck 交错缓冲（义务 14）
 };
 
 } // namespace tl

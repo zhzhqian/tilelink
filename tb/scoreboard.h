@@ -45,6 +45,13 @@ class TlScoreboard {
   void apply(uint32_t master_id, size_t txn_index, const Txn& t);
   void check(uint32_t master_id, const Rsp& r);
 
+  // ---- TL-C 路径（设计文档 §7.5）----
+  // ProbeAckData / ReleaseData 在下游握手那一周期由 fixture 调用：脏 line 回写
+  // 参考内存。之后 Get/atomic 的 apply 自然取到折算后的最新值——manager 必须先
+  // Probe 再服务（§9.4），时序上写回恒早于后续访问的 apply。与两族 check 路径
+  // 正交（不锁 path_：它只写内存，不登记事务）。
+  void apply_writeback(uint64_t addr, data_t data);
+
   const std::vector<std::string>& mismatches() const { return mism_; }
 
   // 已登记但尚未 check 的事务数（legacy 与 accept-order 两族合计）。fixture

@@ -40,6 +40,14 @@ void TlScoreboard::peek(uint64_t addr, uint8_t* dst, size_t n) const {
   for (size_t i = 0; i < n; ++i) dst[i] = mem_[addr + i - base_];
 }
 
+void TlScoreboard::apply_writeback(uint64_t addr, data_t data) {
+  // 整 line 写回（D3：line == w == 8B），无需 mask。
+  assert(in_range(addr, p_.w) && "writeback out of range");
+  for (size_t i = 0; i < p_.w; ++i) {
+    mem_[addr + i - base_] = static_cast<uint8_t>(data >> (8 * i));
+  }
+}
+
 void TlScoreboard::expect(size_t txn_index, const Txn& t) {
   assert(path_ != Path::kAcceptOrder &&
          "mixing legacy expect()/check() with the accept-order path is forbidden"
