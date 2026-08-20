@@ -180,17 +180,40 @@ TEST_F(CReleaseRaceTest, WireGetDuringEvictionReleaseWindow) {
 
   ASSERT_EQ(masters_[2]->done().size(), 1u);
   EXPECT_EQ(masters_[2]->done()[0].data, 0xB0ull);
-  // m0 与 m1 恰一个持 T（m2 的 Get 隐式 cap None）。
-  const bool m0_t = perm(0, kLine) == Perm::T;
-  const bool m1_t = perm(1, kLine) == Perm::T;
-  EXPECT_TRUE(m0_t != m1_t);
+  // m1 是唯一的持有者：m0 拿 kLine2 必须先把 kLine 交回（cap_lines == 1）且此后
+  // 不再 Acquire 它，m2 的 Get 隐式 cap 到 None —— 两者都恒为 N。
+  //
+  // m1 的**等级**则取决于 m2 的 Get 与 m1 的 Acquire 谁先被服务，而那是 xbar 的
+  // 仲裁策略、不是协议要求：Get 在后 ⟹ 按 §2.3 把 m1 从 T 探到 B；Get 在前 ⟹
+  // m1 随后照常拿到 T。两种顺序都合规，所以这里只断言顺序无关的那一半（非 N）。
+  // 「同一 line 至多一个 T」由 coh checker 的 COH_WRITE_UNIQUE 常驻覆盖，不必在
+  // 这里重复。
+  //
+  // 原来这里是 `EXPECT_TRUE(m0_t != m1_t)`（m0/m1 恰一个持 T）。那条只在「Get 不
+  // 降级持有者」的策略下成立（DUT 一度用 cap = toT），设计方裁定 Get 按 §2.3 探
+  // 到 B 之后它恒假 —— 改的是断言而不是 DUT，因为策略是规格侧的决定。
+  EXPECT_EQ(perm(0, kLine), Perm::N);
+  EXPECT_NE(perm(1, kLine), Perm::N);
   EXPECT_EQ(perm(2, kLine), Perm::N);
 }
 
 // Release 不被饿死：manager 持续收 Acquire 的同 line 压力下，在途自愿
 // Release 必须最终被 Ack（§5.3 的第一条义务——不得无限期拒收 C）。
 TEST_F(CReleaseRaceTest, VoluntaryReleaseEventuallyAckedUnderPressure) {
-  build_cap1();
+  // cap_lines == 2，不是本文件其它用例共用的 build_cap1()。下面的终态断言要求
+  // **每条 line 恰一个 T 持有者**，而 cap 为 1 时它恒假：m1 的最后一条 Acquire
+  // 是 kLine2，拿它就必须先把 kLine 交回，而此后没有任何 master 再 Acquire
+  // kLine ⟹ kLine 终态零个 T（两个 bool 同时为 false，EXPECT_TRUE(a != b) 恒败）。
+  //
+  // 代价要写在这里：cap 提到 2 之后本用例只有 2 条 line，谁都不必驱逐，于是
+  // **一条自愿 Release 都不会发生**，C 通道上只剩 Probe 驱动的 ProbeAck。用例名
+  // 里的「VoluntaryRelease」与「不被饿死」这两件事实际上已经不再被这条激励覆盖
+  // （§5.3 那条义务改由 EvictionReleaseRaces* / EvictionChainAllComplete /
+  // AlternatingEvictionPingPong 覆盖，它们仍是 cap == 1）。要把覆盖捞回来又保住
+  // 终态断言，得在末尾补一条「某个 master 重新 Acquire kLine」，而不是改 cap。
+  MultiCTbConfig cfg;
+  cfg.cap_lines = 2;
+  build(cfg);
   push(0, mk_acquire_block(kLine, Grow::NtoT));
   ASSERT_TRUE(run_until_idle(200));
   // m0 连发两条驱逐链，同时 m1 持续抢 line1/line2——若 manager 拒收 C，

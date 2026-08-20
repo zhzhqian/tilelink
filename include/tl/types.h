@@ -1,10 +1,10 @@
 #pragma once
 
-#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <type_traits> // std::make_unsigned（位操作助手）
 
 namespace tl {
 
@@ -79,7 +79,7 @@ enum class Report : uint8_t {
   NtoN = 5
 }; // ProbeAck{,Data}、Release{,Data}
 
-enum class CohProc : uint8_t { InChanA, InChanB, InChanC, InChanD, InChanE };
+enum class ReqState : uint8_t { InChanA, InChanB, InChanC, InChanD, InChanE };
 
 // a_param 的三个**互不相干**的命名空间（Table 23 / 25 / 27）。
 //
@@ -120,7 +120,7 @@ struct LinkParams {
   uint32_t i = 4;
 };
 
-OpB probe_op(Perm cur, Grow req) {
+inline OpB probe_op(Perm cur, Grow req) {
   /* cur can not be Perm::T */
   if (req == Grow::BtoT)
     return OpB::ProbePerm;
@@ -129,7 +129,7 @@ OpB probe_op(Perm cur, Grow req) {
   return OpB::ProbeBlock;
 }
 
-Perm get_grow_perm(Grow acq) {
+inline Perm get_grow_perm(Grow acq) {
   if (acq == Grow::NtoB)
     return Perm::B;
   if (acq == Grow::NtoT || acq == Grow::BtoT)
@@ -138,16 +138,28 @@ Perm get_grow_perm(Grow acq) {
   return Perm::T;
 }
 
-Perm get_prune_perm(Prune pu) {
-  if (pu == Prune::TtoB)
-    return Perm::B;
-  if (pu == Prune::BtoN || pu == Prune::TtoN)
-    return Perm::N;
+inline Perm get_prune_report_perm(uint8_t p) {
+  if (p < static_cast<uint8_t>(Report::TtoT)) {
+    auto pu = static_cast<Prune>(p);
+    if (pu == Prune::TtoB)
+      return Perm::B;
+    if (pu == Prune::BtoN || pu == Prune::TtoN)
+      return Perm::N;
+  } else {
+    auto rp = static_cast<Report>(p);
+    if (rp == Report::NtoN)
+      return Perm::N;
+    if (rp == Report::BtoB)
+      return Perm::B;
+    if (rp == Report::TtoT)
+      return Perm::T;
+  }
+
   assert(false);
   return Perm::T;
 }
 
-Perm get_cap_perm(Cap cap) {
+inline Perm get_cap_perm(Cap cap) {
   if (cap == Cap::toN)
     return Perm::N;
   if (cap == Cap::toB)
@@ -158,7 +170,7 @@ Perm get_cap_perm(Cap cap) {
   return Perm::N;
 }
 
-Grow make_grow_perm(Perm cur, Perm want) {
+inline Grow make_grow_perm(Perm cur, Perm want) {
   if (cur == Perm::N && want == Perm::B)
     return Grow::NtoB;
   if (cur == Perm::N && want == Perm::T)
@@ -169,7 +181,7 @@ Grow make_grow_perm(Perm cur, Perm want) {
   return Grow::NtoT;
 }
 
-Prune make_prune_perm(Perm cur, Perm want) {
+inline Prune make_prune_perm(Perm cur, Perm want) {
   if (cur == Perm::T && want == Perm::B)
     return Prune::TtoB;
   if (cur == Perm::T && want == Perm::N)
@@ -180,7 +192,7 @@ Prune make_prune_perm(Perm cur, Perm want) {
   return Prune::TtoB;
 }
 
-Report make_report_perm(Perm cur) {
+inline Report make_report_perm(Perm cur) {
   if (cur == Perm::T)
     return Report::TtoT;
   if (cur == Perm::B)
@@ -191,7 +203,7 @@ Report make_report_perm(Perm cur) {
   return Report::NtoN;
 }
 
-Cap make_cap_perm(Perm want) {
+inline Cap make_cap_perm(Perm want) {
   if (want == Perm::T)
     return Cap::toT;
   if (want == Perm::B)
@@ -305,6 +317,69 @@ struct ChanD {
   }
 };
 
+// 把地址向下对齐到 beat 起点。
+//
+// 括号位置是 load-bearing：`~sizeof(T) - 1` 与 `~(sizeof(T) - 1)` 都能编译，
+// 前者算出 0xFF..F6 这种垃圾掩码。这个函数的返回值会直接喂给 TlSlave::read()
+// 当地址用，掩码错一位就是 mem_ 越界（ASan 报 heap-use-after-free）。
+inline uint64_t address_align(uint64_t addr) {
+  return addr & ~(sizeof(ChanA::data) - 1);
+}
+
+// ---- 位操作助手 ----
+//
+// 存在的理由是「写反方向不产生任何编译期诊断」：`&= (1 << i)` 与
+// `&= ~(1 << i)` 只差一个字符，前者的语义是「只保留这一位」而不是「清掉这一
+// 位」，而 directory 这种位图上两者都会算出一个看着合理的值。手写掩码的地方
+// 一律改调这两个函数，方向就写在函数名里。
+//
+// 三个实现细节：
+//   * 全程按 T 的无符号对应类型运算再显式收窄。uint8_t 上 `~mask` 会先整型
+//     提升成 int（高 24 位全 1），直接 return 会踩 -Wconversion —— 本项目
+//     刻意开了这条警告，不能靠它沉默。
+//   * 移位常量写 `UT{1}` 而不是 `1UL`：后者在 Windows 上是 32 位，对
+//     uint64_t 位图移位 >= 32 就是 UB。
+//   * 越界位号 assert 而非静默截断。uint8_t 位图上 bit >= 8 意味着 master
+//     数超出了 DataPermContext::directory 的容量，静默截断会让 directory
+//     少记一个 holder，进而漏 Probe —— 正是本仓库要消灭的静默假绿。
+template <typename T> inline T set_bit(T ori, uint32_t bit) {
+  using UT = typename std::make_unsigned<T>::type;
+  assert(bit < 8 * sizeof(T) && "bit index exceeds width of T");
+  return static_cast<T>(static_cast<UT>(ori) | static_cast<UT>(UT{1} << bit));
+}
+
+template <typename T> inline T clr_bit(T ori, uint32_t bit) {
+  using UT = typename std::make_unsigned<T>::type;
+  assert(bit < 8 * sizeof(T) && "bit index exceeds width of T");
+  return static_cast<T>(static_cast<UT>(ori) &
+                        static_cast<UT>(~(UT{1} << bit)));
+}
+
+template <typename T> inline bool test_bit(T ori, uint32_t bit) {
+  using UT = typename std::make_unsigned<T>::type;
+  assert(bit < 8 * sizeof(T) && "bit index exceeds width of T");
+  return (static_cast<UT>(ori) & static_cast<UT>(UT{1} << bit)) != 0;
+}
+
+inline uint32_t id_to_mask(uint32_t id) { return set_bit(0U, id); }
+
+// 最低置位位的位号 / 该位本身。
+//
+// 不用 std::countr_zero：那是 C++20，本项目是 C++17（CMakeLists.txt:10），
+// <bit> 在 C++17 下基本是空的。也不用 std::__countr_zero —— 双下划线是实现
+// 保留名，换个编译器就没有，而这里并不在热路径上，值不上那个赌。
+inline uint32_t lowest_bit_index(uint64_t v) {
+  assert(v != 0 && "lowest_bit_index(0) is undefined");
+  uint32_t i = 0;
+  while ((v & 1u) == 0) {
+    v >>= 1;
+    ++i;
+  }
+  return i;
+}
+
+inline uint64_t lowest_bit(uint64_t v) { return v & (~v + 1u); }
+
 // ---- TL-C 通道（Table 7 / 8 / 10）----
 // 三个结构都刻意不做 to/from 转换助手：B/C/E 没有贯穿 DUT 与 tb 的「事务
 // 描述符」等价物（Txn/Rsp 是 A/D 的概念），权限语义由 coh checker 独立折算，
@@ -339,44 +414,54 @@ struct ChanE {
   uint32_t sink = 0; // echo d_sink（Table 40），唯一字段
 };
 
-// struct ChanSig{
-
-//   union {
-//     ChanA A;
-//     ChanB B;
-//     ChanC C;
-//     ChanD D;
-//     ChanE E;
-//   };
-// }
-
 struct DataPermContext {
-  bool valid;
-  bool dirty;
-  uint64_t data;
-  uint64_t addr;
-  Perm p;
+  bool valid = false;
+  bool dirty = false;
+  uint64_t data = 0;
+  uint64_t addr = 0;
+  Perm p = Perm::N;
   DataPermContext(uint64_t addr, uint64_t data, Perm init_p)
       : valid(true), dirty(false), data(data), addr(addr), p(init_p) {}
   // TODO: not used now;
-  uint64_t used_cycle;
+  uint64_t used_cycle = 0;
   // TODO: only used in l2 cache
-  uint8_t directory;
+  //
+  // directory 必须有初值：构造函数的 mem-init 列表没有它，而 slave 一拿到
+  // pte 就 set_bit/clr_bit 读改写这个字段 —— 少了初值，第一个 holder 是
+  // 谁取决于堆上的残留字节。
+  //
+  // 类型是 uint8_t，所以**本模型最多 8 个 master**。超过 8 会被 set_bit 的
+  // 位宽 assert 拦住（响亮崩掉，不是静默漏记一个 holder）。
+  uint8_t directory = 0;
 };
 using DataPermCtxPtr = std::shared_ptr<DataPermContext>;
 
+// [0, n_ids) 的 ID 空闲池。n_ids 由调用方按位宽算出（source 用 2^o、sink 用
+// 2^i），池子自己不再假设「反正 64 个够用」—— 那样 LinkParams::o 就成了没人
+// 读的摆设，而超出 o 位的 source 一上线就是 monitor 的 A_SOURCE 违规。
 struct source_ctr {
   uint64_t ctr_bit_;
 
-  source_ctr() : ctr_bit_(UINT64_MAX) {}
+  explicit source_ctr(uint32_t n_ids) : ctr_bit_(mask_of(n_ids)) {}
   uint32_t alloc() {
-    assert(ctr_bit_ != 0);
-    auto avail = std::__countr_zero(ctr_bit_);
-    ctr_bit_ &= ~(1UL << avail);
-    return (uint32_t)avail;
+    assert(ctr_bit_ != 0 && "source/sink pool exhausted");
+    const uint32_t avail = lowest_bit_index(ctr_bit_);
+    ctr_bit_ = clr_bit(ctr_bit_, avail);
+    return avail;
   }
 
-  void free(uint32_t idx) { ctr_bit_ |= (1ULL) << idx; }
+  void free(uint32_t idx) { ctr_bit_ = set_bit(ctr_bit_, idx); }
+
+  // 还有空闲 ID 吗。发起侧要靠它决定「能不能再多一条在途」——alloc() 在池空时
+  // 是 assert 崩掉（刻意的响亮失败），所以调用方必须先问，不能拿崩溃当流控。
+  bool has_free() const { return ctr_bit_ != 0; }
+
+private:
+  // n_ids == 64 时 `1ULL << 64` 是 UB，必须单独走一支。
+  static uint64_t mask_of(uint32_t n_ids) {
+    assert(n_ids >= 1 && n_ids <= 64 && "id pool must fit in uint64_t");
+    return n_ids == 64 ? ~0ull : ((1ull << n_ids) - 1ull);
+  }
 };
 
 // active byte lanes（§4.5）。

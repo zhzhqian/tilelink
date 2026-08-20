@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -75,5 +76,43 @@ std::string wave_write(const std::vector<WaveSection>& sections);
 // wave_write + 终端回显路径。fixture 用这个，不要直接用 wave_write：
 // **终端必须回显路径**，否则文件写了也没人知道在哪，整个功能等于没做。
 void dump_wave(const std::vector<WaveSection>& sections);
+
+// ---------------------------------------------------------------------------
+// 崩溃波形
+// ---------------------------------------------------------------------------
+//
+// 上面那一整套都挂在 fixture 的 TearDown() 上。而 `assert()` 会调 abort()、空指针
+// 解引用会发 SIGSEGV，两者都让进程当场死：gtest 不会调 TearDown()、栈上对象不
+// 析构、std::cout 攒下的输出连 flush 都没有。于是**最需要波形的那类失败**
+// （ctest 报 "Subprocess aborted" 或 SEGFAULT）恰好一份波形都没有，只能靠 gdb。
+//
+// 这几个函数补上那条路径：fixture 把「怎么组装波形段」注册进来，信号处理器在
+// 进程死之前把它写盘。
+//
+//   fixture build() 末尾：  wave_arm_crash_dump([this] { return <sections>; });
+//   fixture TearDown() 开头：wave_disarm_crash_dump();
+//
+// 不需要自定义 main()：处理器在第一次 arm 时惰性安装（幂等）。没 arm 过就没有可
+// 转储的东西，也就不需要处理器。
+//
+// 三个刻意的取向：
+//
+//  1. **落盘后原样重抛信号**，恢复 SIG_DFL 再 raise。转储是附加诊断，绝不能把
+//     崩溃吞掉——ctest 必须照旧看到 "Subprocess aborted"，否则一次 abort 会伪装
+//     成通过，那正是本仓库最反对的静默假绿。
+//  2. 文件名带 `.crash` 后缀（wave_<Suite>.<Test>.crash.txt），不覆盖正常波形。
+//     一次崩溃留下的两份文件语义不同：正常那份可能是上一次跑绿时留的。
+//  3. **严格来说不是 async-signal-safe**：组装波形要拼字符串、要 new。这是刻意
+//     的取舍——进程已经在崩溃路径上，拿到诊断比信号安全更值钱，取向同本仓库
+//     「宁可响亮崩掉」。处理器自带重入保护，handler 里再崩会直接放行到默认处置。
+//
+// 遵循 TL_WAVE：off 时不写（判据就是 wave_should_write(true)，崩溃算失败），
+// 但会往 stderr 说一句为什么没写——否则「off 生效」和「转储坏了」分不开。
+using WaveSectionProducer = std::function<std::vector<WaveSection>()>;
+void wave_arm_crash_dump(WaveSectionProducer producer);
+
+// 幂等；未 arm 时调用是空操作。TearDown() 里必须调：fixture 一析构，producer
+// 捕获的 this 就悬空了，留着它等于给下一个崩溃准备一次 use-after-free。
+void wave_disarm_crash_dump();
 
 }  // namespace tl

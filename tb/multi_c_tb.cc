@@ -96,8 +96,10 @@ void MultiCTb::build(const MultiCTbConfig& cfg) {
   xbar_ = std::make_unique<TlXbar>(up_, down_, cfg.n_masters,
                                    cfg.xbar_a_buf_depth, cfg.xbar_d_buf_depth,
                                    cfg.xbar_b_buf_depth);
+  // 末参数是 up_.o —— 义务 9 的 source 拆分点。manager 拿到的是 down_，
+  // down_.o 已经加宽，从它推不出拆分点（见 TlSlave 构造注释）。
   slave_ = std::make_unique<TlSlave>(down_, cfg.base, cfg.bytes,
-                                     cfg.latency_n, cfg.depth);
+                                     cfg.latency_n, cfg.depth, up_.o);
 
   for (uint32_t i = 0; i < cfg.n_masters; ++i) {
     bind(masters_[i]->A, xbar_->up_a(i));   // A: master -> xbar
@@ -156,6 +158,12 @@ void MultiCTb::build(const MultiCTbConfig& cfg) {
   }
   wave_.clear();
   cycle_ = 0;
+
+  // assert()/段错误会让进程当场死，TearDown() 里那套波形转储一次都跑不到。
+  // 把「怎么组装波形段」注册给崩溃处理器，让它在进程死前落一份 .crash 波形。
+  // 和 TearDown 里的 dump_wave 用的是同一个表达式 —— 两处必须一致，否则崩溃
+  // 波形与正常波形的段结构会悄悄分叉。
+  wave_arm_crash_dump([this] { return c_sections(wave_, mon_up_, *mon_dn_); });
 }
 
 size_t MultiCTb::push(uint32_t master_id, const Txn& t) {
@@ -319,6 +327,10 @@ std::string MultiCTb::mismatches_report() const {
 }
 
 void MultiCTb::TearDown() {
+  // 波形转储的正常路径从这里开始，崩溃路径到此为止：解除注册，
+  // 免得 producer 捕获的 this 在 fixture 析构后悬空（见 wave_log.h 头注）。
+  wave_disarm_crash_dump();
+
   if (!masters_.empty() && !expect_violations_) {
     for (uint32_t i = 0; i < cfg_.n_masters; ++i) {
       EXPECT_TRUE(mon_up_[i]->violations().empty())
@@ -408,6 +420,12 @@ void StubCTb::build(uint32_t n_masters, WatchdogLimits w) {
 
   wave_.clear();
   cycle_ = 0;
+
+  // assert()/段错误会让进程当场死，TearDown() 里那套波形转储一次都跑不到。
+  // 把「怎么组装波形段」注册给崩溃处理器，让它在进程死前落一份 .crash 波形。
+  // 和 TearDown 里的 dump_wave 用的是同一个表达式 —— 两处必须一致，否则崩溃
+  // 波形与正常波形的段结构会悄悄分叉。
+  wave_arm_crash_dump([this] { return c_sections(wave_, mon_up_, *mon_dn_); });
 }
 
 void StubCTb::run(uint64_t cycles) {
@@ -537,6 +555,10 @@ void StubCTb::snap_wave() {
 }
 
 void StubCTb::TearDown() {
+  // 波形转储的正常路径从这里开始，崩溃路径到此为止：解除注册，
+  // 免得 producer 捕获的 this 在 fixture 析构后悬空（见 wave_log.h 头注）。
+  wave_disarm_crash_dump();
+
   if (!m_.empty() && !expect_violations_) {
     for (uint32_t i = 0; i < mon_up_.size(); ++i) {
       EXPECT_TRUE(mon_up_[i]->violations().empty()) << report();
@@ -613,6 +635,12 @@ void RealXbarStubCTb::build(uint32_t n_masters, WatchdogLimits w,
 
   wave_.clear();
   cycle_ = 0;
+
+  // assert()/段错误会让进程当场死，TearDown() 里那套波形转储一次都跑不到。
+  // 把「怎么组装波形段」注册给崩溃处理器，让它在进程死前落一份 .crash 波形。
+  // 和 TearDown 里的 dump_wave 用的是同一个表达式 —— 两处必须一致，否则崩溃
+  // 波形与正常波形的段结构会悄悄分叉。
+  wave_arm_crash_dump([this] { return c_sections(wave_, mon_up_, *mon_dn_); });
 }
 
 void RealXbarStubCTb::run(uint64_t cycles) {
@@ -727,6 +755,10 @@ void RealXbarStubCTb::snap_wave() {
 }
 
 void RealXbarStubCTb::TearDown() {
+  // 波形转储的正常路径从这里开始，崩溃路径到此为止：解除注册，
+  // 免得 producer 捕获的 this 在 fixture 析构后悬空（见 wave_log.h 头注）。
+  wave_disarm_crash_dump();
+
   if (!m_.empty() && !expect_violations_) {
     for (uint32_t i = 0; i < mon_up_.size(); ++i) {
       EXPECT_TRUE(mon_up_[i]->violations().empty()) << report();

@@ -102,18 +102,44 @@ sanitizer 那轮的波形不会被普通构建覆盖。
 所以昨天失败留下的 `wave_Foo.Bar.txt` 在 `Foo.Bar` 变绿之后照样躺在那里。要判断本次
 哪些用例失败，先 `rm -rf <构建目录>/wave` 再跑，否则 `ls | wc -l` 数的是历史累积。
 
+#### 崩溃波形 `wave_<Suite>.<Test>.crash.txt`
+
+上面那套挂在 fixture 的 `TearDown()` 上，而 `assert()` → `abort()` 与段错误都让进程当场
+死：gtest 不调 `TearDown()`、对象不析构、`std::cout` 攒下的输出连 flush 都没有。于是
+**最需要波形的那类失败**（`ctest` 报 `Subprocess aborted` / `SEGFAULT`）本来一份都没有。
+
+`tb/wave_log.{h,cc}` 的 `wave_arm_crash_dump()` / `wave_disarm_crash_dump()` 补上这条
+路径：10 个 fixture 的 `build()` 末尾注册、`TearDown()` 开头注销，信号处理器在进程死
+之前落一份带 `.crash` 后缀的波形并往 stderr 回显路径。不需要自定义 `main`（处理器在
+第一次 arm 时惰性安装），所以 `CMakeLists.txt` 没动。
+
+四条要点：
+
+- **崩溃照旧向上传**：转储完恢复 `SIG_DFL` 再 `raise`，`ctest` 仍然看到
+  `Subprocess aborted`（退出码 134）。绝不能把崩溃吞掉——那会让一次 abort 伪装成通过。
+- **`.crash` 后缀不覆盖正常波形**。一次崩溃后目录里可能同时有两份同名文件，语义不同：
+  没后缀那份可能是上一次跑绿时留的。数「本次崩了几个」要 `ls *.crash.txt`。
+- **遵循 `TL_WAVE`**：判据是 `wave_should_write(true)`，`off` 时不写，但会往 stderr 说
+  一句为什么没写——否则「off 生效」与「转储坏了」现象完全一样。
+- **ASan 构建下只接管 `SIGABRT`**，不碰 `SIGSEGV`/`SIGBUS`/`SIGFPE`（`TL_WAVE_UNDER_ASAN`
+  编译期分支）。ASan 自己装了 SIGSEGV 处理器，顶掉它等于拿一张波形换掉本项目最值钱的
+  诊断。ASan 不接管 `SIGABRT`，所以 sanitizer 构建下 assert 一样有崩溃波形。
+
+严格来说处理器不是 async-signal-safe（组装波形要拼字符串、要分配）。这是刻意取舍：
+进程已经在崩溃路径上，拿到诊断比信号安全更值钱。处理器自带重入保护，里面再崩会直接
+放行到默认处置。
+
 ### 当前状态
 
-**TL-C 轮 testbench 已交付（2026-08-12 实测）：基线 545 条 = 482 绿 + 63 红。**
-红的 63 条全部带 C 功能 suite 前缀（依赖未实现的 C DUT，TDD 预期态）；
-绿名单外多一条红都是回归。
+**TL-C 轮 DUT 已实现完毕（2026-08-20 实测）：基线 545 条全绿，普通构建与 sanitizer
+构建都是 545/545。** 现在判据只有一条数字，红一条就是回归。
 
 ```bash
 cmake --build build --target check
-cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 期望 482 passed / 63 failed / 545
-# 红名单判据：失败的必须全部落在 C 功能 suite 内（不带 --output-on-failure）
-cd build && ctest 2>&1 | grep 'Failed' | grep -cvE 'COps|CPerm|CProbe|CContention|CReleaseRace|CBackpressure|CTiming'   # 期望 0
+cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 期望 545 passed / 0 failed
 ```
+
+TDD 的红组阶段已经结束：不再有「预期红」名单，也不必再按 suite 前缀分类失败。
 
 设计规格：`docs/superpowers/specs/2026-08-11-tl-c-design.md`（范围决定 D1–D9、
 tick 契约扩展、directory 状态机、用例清单、规则速查都在里面）。
@@ -126,8 +152,20 @@ done() 项来自 Grant{,Data}；pushed Get/Put/Atomic/Hint 一律原样上线 A 
 （§9.4：manager 先 Probe 回收权限再服务），scoreboard 的 apply 点仍是下游 A
 握手。红组用例全部按这个契约写，偏离它会让绿组判据失效。
 
-历史判据不要再用：多 master 轮的 `grep -cvE 'Xbar|MultiMaster|...'`（367 绿 + 56 红）、
-TL-UH 轮的 `grep -vE 'Atomic|Hint'`（292 绿 + 24 红）、xbar 轮的 423/423 全绿都已结束。
+历史判据不要再用：TL-C 轮交付期的 `grep -cvE 'COps|CPerm|CProbe|...'`（482 绿 + 63 红）、
+多 master 轮的 `grep -cvE 'Xbar|MultiMaster|...'`（367 绿 + 56 红）、TL-UH 轮的
+`grep -vE 'Atomic|Hint'`（292 绿 + 24 红）、xbar 轮的 423/423 全绿都已结束。
+
+**两处规格侧裁定（2026-08-20，改的是 `test/` 而非 DUT，理由记在各自用例里）：**
+
+- 线上 Get 对第三方 holder 的 probe cap 定为 `toB`（设计文档 §2.3），不是 `toT`。
+  连带 `CReleaseRaceTest.WireGetDuringEvictionReleaseWindow` 的终态断言从「m0/m1 恰
+  一个持 T」改成顺序无关的「m1 非 N、m0/m2 为 N」——持有者是 T 还是 B 取决于 Get 与
+  peer Acquire 谁先被仲裁，那不是协议要求。
+- `CReleaseRaceTest.VoluntaryReleaseEventuallyAckedUnderPressure` 的 `cap_lines` 由 1
+  提到 2（该用例不再走 `build_cap1()`）。**代价**：cap 为 2 后它一条自愿 Release 都不
+  再产生（实测 C 通道只剩 ProbeAck），用例名承诺的覆盖已由其余 4 条 `Eviction*` /
+  `AlternatingEvictionPingPong` 承担。
 
 红了先按上面的分工边界定位：**默认假设是 DUT 有 bug**，不要改 `test/` 让它变绿。
 唯一的例外是能证明该断言**对任何合规 DUT 都不可能满足**——`test_atomic.cc` 的串行化

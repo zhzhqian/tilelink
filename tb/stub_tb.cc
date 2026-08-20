@@ -17,6 +17,14 @@ void StubTb::build(const LinkParams& p, WatchdogLimits w) {
   mon_ = std::make_unique<TlMonitor>(p, w);
   mon_->attach(m_->A, s_->D);
   cycle_ = 0;
+
+  // assert()/段错误会让进程当场死，TearDown() 里那套波形转储一次都跑不到。
+  // 把「怎么组装波形段」注册给崩溃处理器，让它在进程死前落一份 .crash 波形。
+  // 和 TearDown 里的 dump_wave 用的是同一个表达式 —— 两处必须一致，否则崩溃
+  // 波形与正常波形的段结构会悄悄分叉。
+  wave_arm_crash_dump([this]() -> std::vector<WaveSection> {
+    return {{"完整信号图", mon_->waveform_full()}};
+  });
 }
 
 void StubTb::run(uint64_t cycles) {
@@ -141,6 +149,10 @@ ChanD StubTb::ack_for(const ChanA& a) const {
 }
 
 void StubTb::TearDown() {
+  // 波形转储的正常路径从这里开始，崩溃路径到此为止：解除注册，
+  // 免得 producer 捕获的 this 在 fixture 析构后悬空（见 wave_log.h 头注）。
+  wave_disarm_crash_dump();
+
   if (!expect_violations_ && mon_) {
   EXPECT_TRUE(mon_->violations().empty()) << report();
   }
@@ -172,6 +184,14 @@ void RealMasterStubSlaveTb::build(const LinkParams& p, uint32_t d_buf_depth,
   mon_ = std::make_unique<TlMonitor>(p, w);
   mon_->attach(m_->A, s_->D);
   cycle_ = 0;
+
+  // assert()/段错误会让进程当场死，TearDown() 里那套波形转储一次都跑不到。
+  // 把「怎么组装波形段」注册给崩溃处理器，让它在进程死前落一份 .crash 波形。
+  // 和 TearDown 里的 dump_wave 用的是同一个表达式 —— 两处必须一致，否则崩溃
+  // 波形与正常波形的段结构会悄悄分叉。
+  wave_arm_crash_dump([this]() -> std::vector<WaveSection> {
+    return {{"完整信号图", mon_->waveform_full()}};
+  });
 }
 
 void RealMasterStubSlaveTb::run(uint64_t cycles) {
@@ -212,6 +232,10 @@ std::string RealMasterStubSlaveTb::report() const {
 }
 
 void RealMasterStubSlaveTb::TearDown() {
+  // 波形转储的正常路径从这里开始，崩溃路径到此为止：解除注册，
+  // 免得 producer 捕获的 this 在 fixture 析构后悬空（见 wave_log.h 头注）。
+  wave_disarm_crash_dump();
+
   if (!expect_violations_ && mon_) {
   EXPECT_TRUE(mon_->violations().empty()) << report();
   // 与 TlTb::TearDown 对齐：只查"无违规"会让一个中途卡死的测试悄悄通过。
@@ -247,6 +271,14 @@ void StubMasterRealSlaveTb::build(const LinkParams& p, uint64_t base,
   mon_ = std::make_unique<TlMonitor>(p, w);
   mon_->attach(m_->A, s_->D);
   cycle_ = 0;
+
+  // assert()/段错误会让进程当场死，TearDown() 里那套波形转储一次都跑不到。
+  // 把「怎么组装波形段」注册给崩溃处理器，让它在进程死前落一份 .crash 波形。
+  // 和 TearDown 里的 dump_wave 用的是同一个表达式 —— 两处必须一致，否则崩溃
+  // 波形与正常波形的段结构会悄悄分叉。
+  wave_arm_crash_dump([this]() -> std::vector<WaveSection> {
+    return {{"完整信号图", mon_->waveform_full()}};
+  });
 }
 
 void StubMasterRealSlaveTb::run(uint64_t cycles) {
@@ -283,6 +315,10 @@ ChanA StubMasterRealSlaveTb::legal_get(uint64_t addr, uint8_t size,
 }
 
 void StubMasterRealSlaveTb::TearDown() {
+  // 波形转储的正常路径从这里开始，崩溃路径到此为止：解除注册，
+  // 免得 producer 捕获的 this 在 fixture 析构后悬空（见 wave_log.h 头注）。
+  wave_disarm_crash_dump();
+
   if (!expect_violations_ && mon_) {
   EXPECT_TRUE(mon_->violations().empty()) << report();
   }

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <queue>
 #include <unordered_map>
 #include <vector>
@@ -104,52 +105,114 @@ namespace tl {
 //     （取向同义务 9：assert 只加在主动发起侧）。
 
 class TlMaster {
-  struct InFlightReq {
+  struct MasterInFlightReq {
 
-    InFlightReq(){};
-    InFlightReq(uint64_t addr, uint32_t source, mask_t mask, uint8_t size,
-                uint32_t tx_index, DataPermCtxPtr pte)
+    MasterInFlightReq(){};
+    MasterInFlightReq(uint64_t addr, uint32_t source, mask_t mask, uint8_t size,
+                      uint32_t tx_index, DataPermCtxPtr pte)
         : valid(true), source(source), addr(addr), mask(mask), size(size),
           tx_index(tx_index), pte(pte) {}
     void invalidate() { valid = false; }
     bool is_valid() const { return valid; }
-    bool valid;
-    uint64_t a_cycle, b_cycle, c_cycle, d_cycle, e_cycle;
-    uint32_t source;
-    uint64_t addr;
-    mask_t mask;
-    uint8_t size;
-    uint64_t data;
-    uint32_t tx_index;
-    uint8_t e_sink;
+    void set_a_fire_cycle(uint64_t cycle) { a_cycle = cycle; }
+    void set_d_fire_cycle(uint64_t cycle) { d_cycle = cycle; }
+    void next_state() {
+      switch (state) {
+      case ReqState::InChanA:
+        state = ReqState::InChanD;
+        break;
+      case ReqState::InChanB:
+        state = ReqState::InChanC;
+        break;
+      case ReqState::InChanC:
+        /* a master request in channel C is the last state */
+        state = ReqState::InChanA;
+        break;
+      case ReqState::InChanD:
+        if (opa == OpA::AcquireBlock || opa == OpA::AcquirePerm)
+          state = ReqState::InChanE;
+        else
+          state = ReqState::InChanA;
+        break;
+      case ReqState::InChanE:
+        state = ReqState::InChanA;
+        break;
+      }
+    }
+    // 全部给类内默认初值。`MasterInFlightReq(){}` 之前什么都不初始化，而当年
+    // TlMaster 一构造就有一个默认构造的在途条目，于是 idle() 第一次被调用
+    // 就在读未初始化的 bool —— UBSan 原话：
+    //   master.h: runtime error: load of value 190, which is not a valid
+    //   value for type 'bool'
+    // 静默读垃圾正是本仓库其他地方用 assert 拼命消灭的失败模式，没有理由在
+    // 状态结构上开例外。
+    bool valid = false;
+    uint64_t a_cycle = 0, b_cycle = 0, c_cycle = 0, d_cycle = 0, e_cycle = 0;
+    uint32_t source = 0;
+    uint64_t addr = 0;
+    mask_t mask = 0;
+    uint8_t size = 0;
+    uint64_t data = 0;
+    uint32_t tx_index = 0;
+    // 与 ChanD::sink / ChanE::sink 同宽（uint32_t）。原来是 uint8_t —— e_sink
+    // 的全部职责就是把 d_sink 原样回声（§6.4 / Table 40），一个只做回声的字段
+    // 却比线上窄，i > 8 时会静默截断成另一个在途 Grant 的 sink。
+    uint32_t e_sink = 0;
     DataPermCtxPtr pte;
-    OpA opa;
-    OpB opB;
-    OpC opc;
-    OpD opD;
-    CohProc loc;
+    OpA opa = OpA::Get;
+    OpB opb = OpB::ProbeBlock;
+    OpC opc = OpC::ProbeAck;
+    OpD opd = OpD::AccessAck;
+    ReqState state = ReqState::InChanA;
   };
 
-  struct InFlightProbe {
+  struct MasterInFlightProbe {
 
-    InFlightProbe() {}
-    InFlightProbe(uint64_t addr, uint32_t source, mask_t mask, uint8_t size,
-                  DataPermCtxPtr pte)
+    MasterInFlightProbe() {}
+    MasterInFlightProbe(uint64_t addr, uint32_t source, mask_t mask,
+                        uint8_t size, DataPermCtxPtr pte)
         : valid(true), source(source), addr(addr), mask(mask), size(size),
           pte(pte) {}
     void invalidate() { valid = false; }
     bool is_valid() const { return valid; }
-    bool valid;
-    uint64_t a_cycle, b_cycle, c_cycle, d_cycle, e_cycle;
-    uint32_t source;
-    uint64_t addr;
-    mask_t mask;
-    Perm ask_perm;
-    uint8_t size;
-    uint64_t data;
+    bool valid = false; // 同上：未初始化的 valid 被 is_valid() 直接读
+    uint64_t a_cycle = 0, b_cycle = 0, c_cycle = 0, d_cycle = 0, e_cycle = 0;
+    uint32_t source = 0;
+    uint64_t addr = 0;
+    mask_t mask = 0;
+    Perm ask_perm = Perm::N;
+    uint8_t size = 0;
+    uint64_t data = 0;
     DataPermCtxPtr pte;
-    OpB opB;
-    OpC opc;
+    OpB opb = OpB::ProbeBlock;
+    OpC opc = OpC::ProbeAck;
+  };
+
+  // 在途自愿 Release（义务 14）。独立于 fly_reqs_ / fly_prob_req_：它的 source
+  // 是 master 本地新分配的（义务 17 的 Release 那一半），响应是 D 上的
+  // ReleaseAck，与 A 事务共用 D 通道但不共用在途表。
+  //
+  // 两个 bool 而不是一个状态枚举：valid 是「这条驱逐还没走完」，awaiting_ack 是
+  // 「已经上线、在等 ReleaseAck」。c_chan_tick() 要靠后者区分「该 present」与
+  // 「已 present 别再发」，而义务 14 的三条禁令（同 line 不得再 Acquire、不得
+  // 再 Release、不得回 ProbeAck）看的是前者 —— 两个问题，两个位。
+  struct MasterRelease {
+    void invalidate() {
+      valid = false;
+      awaiting_ack = false;
+    }
+    bool is_valid() const { return valid; }
+    bool valid = false;
+    bool awaiting_ack = false;
+    uint64_t line = 0;
+    uint32_t source = 0;
+    uint8_t param = 0;
+    uint64_t data = 0;
+    // Release 之后本地剩下的权限。容量替换是 N（整条交回），而「为了让接下来
+    // 那条 Acquire 的 Grow 参数合法」而做的收缩可能只到 B（TtoB）。
+    Perm target = Perm::N;
+    DataPermCtxPtr pte;
+    OpC opc = OpC::Release;
   };
 
 public:
@@ -168,10 +231,6 @@ public:
   InPort<ChanB> B;
   OutPort<ChanC> C;
   OutPort<ChanE> E;
-  // max support 64 source
-  uint64_t free_source_bit;
-  std::size_t abs_idx_map[64];
-  std::size_t req_cnter;
 
   // 排入待发队列。txn_index 按 push 顺序从 0 递增。
   void push(const Txn &t);
@@ -186,19 +245,35 @@ public:
 
 private:
   LinkParams p_;
-  uint32_t d_buf_depth_;
+  // 这里原来有个 `uint32_t d_buf_depth_`：构造函数存下来，没有任何一处读它。
+  //
+  // 删掉而不是「找个地方读一下」，因为义务 3 要求的那一级 D 输入缓冲在本实现里
+  // 是**结构性满足**的，不需要容器：d_chan_tick() 无条件 set_ready() 并在同一
+  // tick 内把这一拍的 D beat 处理完退休，所以任何时刻压在输入口的 beat 至多
+  // 一个（D 上一拍最多一次握手）。depth > 1 在这个形状下不可观测 —— 留一个
+  // 存了没人读的字段，只会让下一个人以为缓冲深度是可调的。
+  // 构造参数保留（fixture 都在传），值在构造函数里 assert >= 1。
+  // 缓存容量（line 数）。原来构造函数拿到它就 `(void)cap_lines;` 丢掉，于是
+  // 权限表无限大、永不替换 ⟹ 自愿 Release 一条都不会发，义务 14 整条是死的。
+  uint32_t cap_lines_;
   uint64_t cycle_ = 0;
-  bool fly_rsp;
-  InFlightReq fly_req_;
-  InFlightProbe fly_prob_req_;
-  // std::queue<Rsp> e_rsp_fly;
+  // 在途 A 事务，按发出顺序。原来是**单个** MasterInFlightReq：一条请求收到 D
+  // 之前不发下一条，于是 depth > 1 的 slave 永远等不到第二条请求，义务 1 的
+  // 「响应被接受那一周期不可复用 source」也测不到（只有一个 source 在流转）。
+  //
+  // 队尾是「刚 present、还没握手」的那条（present 的前提是 !A.is_valid()，所以
+  // 至多一条）；队首是最老的在途事务。deque 而不是 map<source>：done() 要按 D
+  // 到达顺序追加，而顺序信息本身就是这个容器。
+  std::deque<MasterInFlightReq> fly_reqs_;
+  MasterInFlightProbe fly_prob_req_;
+  MasterRelease fly_rel_;
+  // C 上这一拍 present 的是 Release 还是 ProbeAck。两族共用一个 OutPort，而
+  // has_fired() 只说「握手了」，不说握手的是谁。
+  bool c_presented_release_ = false;
   std::unordered_map<uint64_t, DataPermCtxPtr> pt;
   std::vector<Rsp> done_;
   std::queue<Txn> pending_req_;
   uint32_t tx_index;
-  // std::queue<Txn> d_req_fly;
-  // std::queue<ChanE> e_req_fly;
-  // std::queue<ChanC> c_req_fly;
 
   Level A_op_to_level(OpA op) {
     switch (op) {
@@ -218,31 +293,28 @@ private:
     }
   }
 
-  uint8_t make_bit_mask(uint64_t addr, uint32_t size, uint32_t width) {
-    uint8_t mask = 0;
-    uint64_t beat_off = addr & (width - 1);
-    for (uint32_t s = 0; s < size; s++) {
-      mask |= 1UL << (s + beat_off);
-    }
-    return mask;
-  }
-  // void free_source(uint32_t id, std::size_t &abs_idx) {
-  //   abs_idx = abs_idx_map[id];
-  //   free_source_bit |= 1 << id;
-  // }
-  // uint32_t alloc_source() {
-
-  //   if(free_source_bit == 0)
-  //     return UINT32_MAX;
-  //   auto id = ffsll(free_source_bit) - 1;
-  //   free_source_bit &= ~(1UL << id);
-  //   abs_idx_map[id] = req_cnter++;
-  //   return (uint32_t)id;
-  // }
-
+  // a_mask 一律走 types.h 的 active_mask()：它带 4 条前提 assert（w 是 2 的幂、
+  // w <= mask_t 位宽、size <= max_size、address 按 size 对齐）。这里曾有一份
+  // 名为 make_bit_mask 的第二实现，零 assert 且 size 参数的单位是字节而非
+  // log2 —— 两个单位约定共存正是本仓库最想消灭的静默假绿来源。
   source_ctr sc;
-  Rsp handle_d_cmd(const ChanD &pkt);
-  void handle_b_cmd(ChanB &pkt);
+
+  // ---- 容量替换（义务 10 的 cap_lines_ 那一半）----
+  // 只有权限 != N 的 entry 才占容量：一条 Get / Put 也会在 pt 里留下 entry，但
+  // 它没有任何权限可交回，不该触发驱逐。
+  bool holds_line(uint64_t line) const;
+  uint32_t held_lines() const;
+  // 建一条自愿 Release：把 pte 的权限降到 target。两个调用点，容量替换与
+  // Grow 参数对齐（见 a_chan_tick）。
+  void start_release(const DataPermCtxPtr &pte, Perm target);
+  // 选牺牲者（LRU，用 DataPermContext::used_cycle）并建 fly_rel_。keep_line 是
+  // 正要 Acquire 的那条，不能选它自己。
+  bool start_eviction(uint64_t keep_line);
+  void handle_release_ack();
+
+  MasterInFlightReq *find_req(uint32_t source);
+  bool has_coherent_req() const;
+  Rsp handle_d_cmd(MasterInFlightReq &req, const ChanD &pkt);
   void a_chan_tick();
   void b_chan_tick();
   void c_chan_tick();

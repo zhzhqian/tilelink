@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdint>
 #include <queue>
+#include <type_traits>
 #include <vector>
 
 #include "tl/port.h"
@@ -105,6 +106,13 @@ namespace tl {
 //     （StubCTb / RealXbarStubCTb 会往 B/C/E 上注入任意信号）。
 
 class TlXbar {
+  // 数据成员的**声明顺序就是初始化顺序**：channel 的构造函数要读 n_masters_，
+  // 所以 up_/down_/n_masters_ 必须声明在五个 channel 之前（顺序不一致时
+  // -Wreorder 会报，但那只是警告，真正的后果是 channel 拿到未初始化的 N）。
+  LinkParams up_, down_;
+  uint32_t n_masters_;
+
+  // N 上游 → 1 下游：仲裁合并（A / C / E）。
   template <typename C> class MtoSChannel {
     friend TlXbar;
     TlXbar *xbar_;
@@ -114,39 +122,58 @@ class TlXbar {
     uint32_t buf_depth_;
     uint32_t grant_;
     MtoSChannel(TlXbar *xbar, uint32_t buf_depth)
-        : xbar_(xbar), up_m_(xbar_->n_masters_), buf_depth_(buf_depth){}
+        : xbar_(xbar), up_m_(xbar_->n_masters_), buf_depth_(buf_depth),
+          grant_(0) {}
     void tick() {
+      // --- 下游发（寄存转发，义务 8b：T 接受、T+1 present）---
+      // clear_fire() 同时清 fired 与 valid，不必再 unset_valid()。
       if (down_s_.has_fired()) {
         buf_.pop();
         down_s_.clear_fire();
       }
       if (!buf_.empty() && !down_s_.is_valid()) {
-        auto sig = buf_.front();
+        down_s_.set_signal(buf_.front());
         down_s_.set_valid();
-        down_s_.set_signal(sig);
       }
-      for (auto i = 0U; i < up_m_.size(); i++) {
+
+      // --- 上游收（组合检测，ready 只由缓冲余量 + grant 决定，义务 1）---
+      // ready 每拍全量清零重算：残留的高会变成「ready 高 / valid 低」的悬空
+      // 授权，下一拍上游一 present 就被同 tick 消费掉，线上永远看不到
+      // valid && ready 同高 —— checker 报 XBAR_A_NO_INVENT。
+      const uint32_t n = static_cast<uint32_t>(up_m_.size());
+      for (uint32_t i = 0; i < n; i++)
         up_m_[i].unset_ready();
-      }
-      if (buf_.size() < buf_depth_) {
-        for (auto i = 0U; i < up_m_.size(); i++) {
-          const auto link = (grant_ + i) % up_m_.size();
-          if (!up_m_[link].is_valid())
-            continue;
-          up_m_[link].set_ready();
-          if (up_m_[link].fire()) {
-            auto sig = up_m_[link].get_signal();
+      if (buf_.size() >= buf_depth_)
+        return;
+      for (uint32_t i = 0; i < n; i++) {
+        // 轮转基准固定为 grant_，绝不在循环体内把它当基准改（改了会让 link
+        // 序列塌掉：n=3 时变成 1,0,0，link 2 永远不被扫到）。
+        const uint32_t link = (grant_ + i) % n;
+        if (!up_m_[link].is_valid())
+          continue;
+        // ready 与 fire 必须落在**同一条** link 上：拉高 A 的 ready 却去 fire
+        // 别的通道，等于 winner 永远收不到 fired、转发出去的是另一条 link 的
+        // （很可能已撤回、全零的）payload。
+        up_m_[link].set_ready();
+        if (up_m_[link].fire()) {
+          auto sig = up_m_[link].get_signal();
+          // 义务 9：A/C 的 source 按 (link_id << up.o) | up_source 重映射。
+          // 义务 13 第三条：E 的 e_sink 是**下游命名空间**（§6.4，由 manager
+          // 分配、对全部在途 Grant 唯一），透传不重映射——ChanE 连 source
+          // 字段都没有，这里必须编译期分流。
+          if constexpr (!std::is_same_v<C, ChanE>)
             sig.source = xbar_->map_source(link, sig.source);
-            buf_.push(sig);
-            grant_ = (link + 1) % up_m_.size();
-          }
+          buf_.push(sig);
+          grant_ = (link + 1) % n; // round-robin：下一拍从下一条起
         }
+        // 一拍最多授权一条 link：不 break 的话会给所有 valid 的上游同时拉高
+        // ready 并逐个 push，buf_depth_ == 1 也能压进 N 个 beat。
+        break;
       }
     }
-    bool is_idle() const {
-      return buf_.empty() && !down_s_.is_valid();
-    }
+    bool is_idle() const { return buf_.empty() && !down_s_.is_valid(); }
   };
+  // 1 下游 → N 上游：按 source 单播（B / D）。
   template <typename C> class StoMChannel {
     friend TlXbar;
     TlXbar *xbar_;
@@ -156,35 +183,58 @@ class TlXbar {
     uint32_t buf_depth_;
     uint32_t active_link_;
     StoMChannel(TlXbar *xbar, uint32_t buf_depth)
-        : xbar_(xbar), up_m_(xbar->n_masters_), buf_depth_(buf_depth), active_link_(UINT32_MAX){}
+        : xbar_(xbar), up_m_(xbar->n_masters_), buf_depth_(buf_depth),
+          active_link_(UINT32_MAX) {}
     void tick() {
-      if (down_s_.fire()) {
+      // --- 下游收（寄存检测，输入缓冲吸收，义务 6）---
+      // 顺序 load-bearing，两条：
+      //  * **先 fire、后写 ready**：fire() 里的 *valid 是上一拍的值（slave 在
+      //    xbar 之后 tick），必须与**上一拍 present 出去的** ready 相与才等于
+      //    线上真实握手。反过来写会让 ready 0->1 那拍提前一拍抓走 beat，并在
+      //    下游握手同拍就转发到上游 —— checker 报 XBAR_D_NO_INVENT。
+      //  * **本段必须在「上游发」之前**：这样本拍收下的 beat 当拍就能向上游
+      //    present（义务 7 明确允许的旁路）。挪到后面会让每个响应多走一拍，
+      //    d_cycle == a_cycle + latency_n + 2 变成 +3，MultiTimingTest 整组红。
+      if (down_s_.fire())
         buf_.push(down_s_.get_signal());
-      }
+
+      // --- 上游发：present 槽退休（被拒后保持 present，义务 3）---
+      // 必须取**引用**：OutPort 自己持有 sig/valid/fired（port.h），按值拷贝
+      // 之后 set_valid()/set_signal()/clear_fire() 全写在副本上，真端口一辈子
+      // 不动 —— 整条上游通道是死的。
       if (active_link_ != UINT32_MAX) {
-        auto act_chan = up_m_[active_link_];
-        if (act_chan.has_fired()) {
+        auto &act = up_m_[active_link_];
+        if (act.has_fired()) {
           buf_.pop();
+          act.clear_fire();
           active_link_ = UINT32_MAX;
-          act_chan.clear_fire();
         }
       }
       if (!buf_.empty() && active_link_ == UINT32_MAX) {
         auto sig = buf_.front();
-        auto link = xbar_->unmap_link(sig.source);
-        auto chan = up_m_[link];
+        // 单播路由 = 义务 9 的反向（B 同理，义务 13 第一条）。
+        const uint32_t link = xbar_->unmap_link(sig.source);
+        // 越界一律响亮崩掉，不静默钳位（本仓库的验证取向）。合规的下游只会
+        // echo 回 xbar 自己发出去的 source，越界意味着上游 link 不存在，没有
+        // 任何可路由的去处。注意这与义务 12/16 不冲突：那两条管的是
+        // level/opcode 非法，不是路由目标不存在。
+        assert(link < up_m_.size() &&
+               "downstream source maps to a nonexistent upstream link");
         sig.source = xbar_->unmap_source(sig.source);
-        chan.set_signal(sig);
-        chan.set_valid();
+        auto &ch = up_m_[link];
+        ch.set_signal(sig);
+        ch.set_valid();
         active_link_ = link;
       }
+
+      // 为**下一拍**承诺落脚点（义务 6/7）：此刻 buf_ 已完成本拍的 pop 与 push。
       down_s_.set_ready(buf_.size() < buf_depth_);
     }
-    bool is_idle() const {
-      return buf_.empty();
-    }
+    // present 槽里还挂着没被收走的 beat 时不算 idle，否则 run_until_idle 会在
+    // 上游还有一个 valid 没落地的时候提前返回。
+    bool is_idle() const { return buf_.empty() && active_link_ == UINT32_MAX; }
   };
-  uint32_t n_masters_;
+
   MtoSChannel<ChanA> a_chan;
   StoMChannel<ChanB> b_chan;
   MtoSChannel<ChanC> c_chan;
@@ -202,6 +252,15 @@ public:
   TlXbar(const LinkParams &up, const LinkParams &down, uint32_t n_masters,
          uint32_t a_buf_depth = 1, uint32_t d_buf_depth = 1,
          uint32_t b_buf_depth = 1);
+
+  // 下游 link。xbar 在下游是「master 角色」：发 A、收 D；TL-C 扩展：收 B、
+  // 发 C/E。端口实体由各 channel 持有（down_s_），这里是绑到它们身上的引用，
+  // 所以必须声明在五个 channel **之后**（引用成员的初始化顺序同样看声明顺序）。
+  OutPort<ChanA> &A;
+  InPort<ChanB> &B;
+  OutPort<ChanC> &C;
+  InPort<ChanD> &D;
+  OutPort<ChanE> &E;
 
   // 上游第 i 条 link（i < n_masters）。xbar 在上游是「slave 角色」：收 A、发
   // D。 TL-C 扩展：发 B、收 C/E（义务 13 的角色表见设计文档 §3.1）。
@@ -234,49 +293,12 @@ private:
     return down_source & ((1u << up_.o) - 1u);
   }
 
-  LinkParams up_, down_;
-  // uint32_t a_buf_depth_, d_buf_depth_;
+  // 端口容器在各 channel 的构造函数里一次性定尺寸，此后绝不 resize /
+  // push_back：bind() 存的是裸指针，容器一旦重分配，全部
+  // sig/valid/ready/fired 指针同时悬空（设计文档 §4.1 的悬空陷阱，本仓库已有
+  // 三次先例，ASan 才看得见）。
+
   uint64_t cycle_ = 0;
-
-  // uint32_t grant_a_;
-  // uint32_t last_active_d_;
-
-  // std::queue<ChanA> a_buf_;
-  // std::queue<ChanD> d_buf_;
-
-  // // 端口容器在构造时一次性定尺寸，此后绝不 resize / push_back：bind() 存的是
-  // // 裸指针，容器一旦重分配，全部 sig/valid/ready/fired
-  // 指针同时悬空（设计文档
-  // // §4.1 的悬空陷阱，本仓库已有三次先例，ASan 才看得见）。
-  // std::vector<InPort<ChanA>> up_a_;
-  // std::vector<OutPort<ChanD>> up_d_;
-  // std::vector<OutPort<ChanB>> up_b_;
-  // std::vector<InPort<ChanC>> up_c_;
-  // std::vector<InPort<ChanE>> up_e_;
-
-  // // 下游 link。xbar 在下游是「master 角色」：发 A、收 D。
-  // // TL-C 扩展：收 B、发 C/E。
-  // OutPort<ChanA> A;
-  // InPort<ChanD> D;
-  // InPort<ChanB> B;
-  // OutPort<ChanC> C;
-  // OutPort<ChanE> E;
-
-  // void a_chan_tick();
-  // void b_chan_tick();
-  // void c_chan_tick();
-  // void d_chan_tick();
-  // void e_chan_tick();
-
-  // TODO(impl): 以下状态需要实现者补齐——
-  //   * 上游 A 缓冲（深度 a_buf_depth_）与 N→1 仲裁（固定优先级即合规，§5.2）
-  //   * 下游 A 输出寄存（义务 8b：T 接受、T+1 present）
-  //   * 下游 D 输入缓冲（深度 d_buf_depth_，义务 6）
-  //   * 上游 D 派发：每 link 一个 present 槽（被拒后保持，义务 3）
-  //   * 在途下游请求计数（idle() 与义务 11 的豁免判据）
-  //   * TL-C：下游 B 输入缓冲（深度 b_buf_depth_，义务 14）与单播路由、
-  //     上游 B present 槽（被拒后保持）、上游 C/E 仲裁与寄存转发、
-  //     C 的 source 重映射（义务 13）
 };
 
 } // namespace tl

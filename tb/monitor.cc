@@ -650,16 +650,22 @@ std::string TlMonitor::waveform_range(size_t begin) const {
   //   * a_prm  —— UH 下 a_param 携带 ALU 操作码，是失败时最关键的信息之一：
   //     一条 atomic 的波形不带 param，就分辨不出它是 ADD 还是 SWAP。UL 时代
   //     它恒 0，故曾被刻意省略，那个前提现已失效。
+  //   * d_prm / d_sink —— 同一个前提在 TL-C 下对 D 也失效了，故一并补回：
+  //     Grant/GrantData 的 d_param ∈ Cap（kDInfo param_max=2），是 manager 实际
+  //     授予的权限，COH_* 那族规则（权限迁移、INV-P1/P2）的判定核心；d_sink 则
+  //     决定 E 通道 GrantAck 的配对对象。两者在 UL/UH 下确实恒 0 / don't-care，
+  //     但列的存在与否不能随 level 变——那会让 UL 与 C 的转储无法互相 diff。
   //
-  // d_sink 仍刻意省略：UL/UH 下 don't-care，占一列只会挤掉真正有自由度的字段。
   // TL-C 追加 B/C/E 三组列（b 带 src：单播路由的依据；c 带 prm：权限迁移是
-  // 失败时最关键的信息；e 只有 sink）。仅 level == C 时打印，UL/UH 输出保持
-  // 逐字节不变——既有波形 diff 基线不受影响。
+  // 失败时最关键的信息；e 只有 sink）。这三组仅 level == C 时打印。
+  //
+  // 注意 d_prm / d_sink 两列**无条件打印**，于是 UL/UH 的输出也随之变化：
+  // TL-C 之前的波形文件不能再当 diff 基线用，需要重新取一份。
   const bool is_c = p_.level == Level::C;
   std::string s =
       "cycle  a_val a_rdy a_op     a_prm a_src a_addr     a_size a_mask "
       "a_data             | "
-      "d_val d_rdy d_op    d_src d_size d_den d_cor d_data";
+      "d_val d_rdy d_op    d_prm d_src d_sink d_size d_den d_cor d_data";
   if (is_c) {
     s += " | b_val b_rdy b_op     b_prm b_src b_addr"
          " | c_val c_rdy c_op      c_prm c_src c_addr"
@@ -693,17 +699,20 @@ std::string TlMonitor::waveform_range(size_t begin) const {
     const char* nl = is_c ? "" : "\n";
     if (b.d_valid) {
       std::snprintf(line, sizeof line,
-                    "  %d     %d   %-7s %-5u %-6u %-5d %-5d 0x%016llx%s",
+                    "  %d     %d   %-7s %-5u %-5u %-6u %-6u %-5d %-5d "
+                    "0x%016llx%s",
                     b.d_valid ? 1 : 0, b.d_ready ? 1 : 0,
                     kDInfo[static_cast<uint8_t>(b.d.opcode) & 7].name,
-                    b.d.source,
+                    static_cast<unsigned>(b.d.param),
+                    b.d.source, b.d.sink,
                     static_cast<unsigned>(b.d.size), b.d.denied ? 1 : 0,
                     b.d.corrupt ? 1 : 0,
                     static_cast<unsigned long long>(b.d.data), nl);
     } else {
       std::snprintf(line, sizeof line,
-                    "  0     %d   %-7s %-5s %-6s %-5s %-5s %s%s",
-                    b.d_ready ? 1 : 0, "-", "-", "-", "-", "-", "-", nl);
+                    "  0     %d   %-7s %-5s %-5s %-6s %-6s %-5s %-5s %s%s",
+                    b.d_ready ? 1 : 0, "-", "-", "-", "-", "-", "-", "-", "-",
+                    nl);
     }
     s += line;
     if (is_c) {
