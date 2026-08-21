@@ -55,7 +55,17 @@ enum class OpC : uint8_t {
   ReleaseData = 7,
 };
 
+// 权限等级。**枚举子的序是 load-bearing 的**：N < B < T，多处直接拿 < / >
+// 比较权限强弱，而不是逐个枚举子判等 ——
+//   master.cc  start_release()  assert(target < pte->p)     "Release 必须真的收缩"
+//   master.cc  a_chan_tick()    if (cur > need)             "手里比 Grow 声明的多"
+//   master.cc  c_chan_tick()    want_perm < cur_perm        "这条 Probe 是否收缩"
+// 相邻的 Level 为同样的理由写了 6 行注释 + static_assert + 运行时镜像测试
+// （tb/op_info.h、test_types.cc），这个枚举以前什么都没有。重排枚举子不会产生
+// 任何编译期诊断，而后果是"权限比较全部反向"这种最难查的错。
 enum class Perm : uint8_t { N = 0, B = 1, T = 2 };
+static_assert(Perm::N < Perm::B && Perm::B < Perm::T,
+              "Perm 的序被用来比较权限强弱，不可重排");
 
 // a/b/c/d_param 的权限迁移命名空间（Table 31）。四个互不相干的 enum，
 // 理由同 AriOp / LogOp / HintOp 的三 enum 先例：Cap 的 toT(0) 与 Grow 的
@@ -222,10 +232,14 @@ struct Txn {
                    // 被忽略——master 自行按 size + address 计算（§4.5）
   data_t data = 0; // Get 时忽略
   bool corrupt = false;
-  /* TODO: move to another struct? */
-  uint64_t a_cycle = 0; // A 握手成立的周期
-  uint64_t d_cycle = 0; // D 握手成立的周期（线上事件，= a_cycle + N）
-  uint64_t retire_cycle = 0; // master 放入 done() 的周期（恒 = d_cycle + 1）
+  // 这里原来有 a_cycle / d_cycle / retire_cycle 三个字段（挂着一句
+  // `TODO: move to another struct?`），零读零写 —— 它们是 Rsp 那三个的影子拷贝。
+  // 删掉而不是"搬到别的 struct"：Txn 是**请求**描述符，请求方在 push() 的时刻
+  // 不可能知道 d_cycle 和 retire_cycle，那两个字段在这里没有可填的值。
+  //
+  // 留着的代价不是浪费 24 字节，而是正下方 Rsp 的那段警告（"三个字段类型相同
+  // 且相邻，请逐字段按名赋值"）在 Txn 上完全没有对应的守卫：一份同型相邻的
+  // 三元组，无人看守，且和真正在用的那份同名。
 
   // a_param。Get / PutFullData / PutPartialData 恒 0（Table 16-18）；
   // ArithmeticData / LogicalData 存 ALU 操作码（Table 23/25）；
@@ -361,9 +375,14 @@ template <typename T> inline bool test_bit(T ori, uint32_t bit) {
   return (static_cast<UT>(ori) & static_cast<UT>(UT{1} << bit)) != 0;
 }
 
-inline uint32_t id_to_mask(uint32_t id) { return set_bit(0U, id); }
-
-// 最低置位位的位号 / 该位本身。
+// 最低置位位的位号。
+//
+// 这里原来还有一个 `lowest_bit()`（返回该位本身，即掩码）和一个
+// `id_to_mask()`，两个都是全仓零调用。删掉的理由不是"省几行"：
+// `lowest_bit` 与 `lowest_bit_index` 差 6 个字符，一个返回掩码一个返回位号，
+// 而 slave.h 的 probe_master() 头注里记着一次真实事故——返回掩码却被当 link_id
+// 喂给 map_source()，link 2 被算成 link 4。调用点修好了，把犯罪工具留在工具箱
+// 里没有意义。要掩码的地方写 set_bit(0U, i)，方向写在名字里。
 //
 // 不用 std::countr_zero：那是 C++20，本项目是 C++17（CMakeLists.txt:10），
 // <bit> 在 C++17 下基本是空的。也不用 std::__countr_zero —— 双下划线是实现
@@ -377,8 +396,6 @@ inline uint32_t lowest_bit_index(uint64_t v) {
   }
   return i;
 }
-
-inline uint64_t lowest_bit(uint64_t v) { return v & (~v + 1u); }
 
 // ---- TL-C 通道（Table 7 / 8 / 10）----
 // 三个结构都刻意不做 to/from 转换助手：B/C/E 没有贯穿 DUT 与 tb 的「事务
@@ -439,10 +456,24 @@ using DataPermCtxPtr = std::shared_ptr<DataPermContext>;
 // [0, n_ids) 的 ID 空闲池。n_ids 由调用方按位宽算出（source 用 2^o、sink 用
 // 2^i），池子自己不再假设「反正 64 个够用」—— 那样 LinkParams::o 就成了没人
 // 读的摆设，而超出 o 位的 source 一上线就是 monitor 的 A_SOURCE 违规。
-struct source_ctr {
-  uint64_t ctr_bit_;
+//
+// 名字原来叫 `source_ctr`，两处不对：
+//   * 它分配的不只是 source。TlSlave 拿它分配 **d_sink**（slave.cc 的构造函数
+//     里专门留了一句"别拿 p.o 填"来提醒这件事）—— 一个名字说 source 的类型，
+//     其两个使用者一个用它管 source 一个用它管 sink，名字在说谎。
+//   * snake_case 在这个代码库里是**函数**的形状（a_chan_tick / active_mask /
+//     set_bit），类型一律 PascalCase（TlMaster / LinkParams / DataPermContext /
+//     ChanA）。混进来一个 snake_case 类型，读代码时 `source_ctr sc;` 会先被
+//     当成一次函数调用。
+//
+// 封装也是反的：`ctr_bit_` 原来是 **public** 却带着私有风格的尾下划线，而
+// `mask_of()` —— 一个纯函数 —— 反倒是 private。于是任何人都能
+// `sc.ctr_bit_ = 0` 把池子清空（alloc() 会 assert 崩在"池子耗尽"上，而真正的
+// 原因在别的文件里），它想藏的却是唯一无害的东西。现在位图私有，接口只剩
+// alloc / free / has_free 三个。
+struct IdPool {
+  explicit IdPool(uint32_t n_ids) : ctr_bit_(mask_of(n_ids)) {}
 
-  explicit source_ctr(uint32_t n_ids) : ctr_bit_(mask_of(n_ids)) {}
   uint32_t alloc() {
     assert(ctr_bit_ != 0 && "source/sink pool exhausted");
     const uint32_t avail = lowest_bit_index(ctr_bit_);
@@ -462,6 +493,8 @@ private:
     assert(n_ids >= 1 && n_ids <= 64 && "id pool must fit in uint64_t");
     return n_ids == 64 ? ~0ull : ((1ull << n_ids) - 1ull);
   }
+
+  uint64_t ctr_bit_;
 };
 
 // active byte lanes（§4.5）。

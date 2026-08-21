@@ -22,8 +22,10 @@ TlSlave::TlSlave(const LinkParams &p, uint64_t base, uint64_t bytes,
                  uint32_t latency_n, uint32_t depth, uint32_t up_o)
     : p_(p), base_(base), bytes_(bytes), latency_n_(latency_n), depth_(depth),
       up_o_(up_o != 0 ? up_o : p.o), mem_(bytes, 0),
-      // sc 分配的是 d_sink，值域 [0, 2^i)（§6.4），不是 source —— 别拿 p.o 填。
-      sc(1u << p.i) {
+      // 池子的容量按 **p.i** 算：它分配的是 d_sink（值域 [0, 2^i)，§6.4），
+      // 不是 source —— 别拿 p.o 填。名字原来叫 `sc`，一个说 source 的缩写管着
+      // sink，所以这句提醒不得不写在这里；改名之后它才是自解释的。
+      sink_pool_(1u << p.i) {
   assert(base % p.w == 0 && "slave base must be bus-width aligned");
   assert(bytes % p.w == 0 && "slave size must be a multiple of bus width");
   assert(p.i >= 1 && p.i <= 6 && "sink pool must fit in uint64_t");
@@ -113,49 +115,143 @@ void TlSlave::write(uint64_t addr, uint64_t data, mask_t mask) {
 // handle_arith_op / handle_log_op 与 split_64 / merge_64 已合并进 slave.h 的
 // atomic_apply()：那两份实现逐行 90% 相同，只差有符号/无符号与操作码表。
 
-bool TlSlave::satisfy_req_perm(Grow req, Perm cur, Perm &next, Cap &send) {
-  // send 无条件先定下来。它只由请求方要的权限决定（NtoB 容得下共享 → 探到 B；
+// static：不碰任何成员。原来是非 static 成员函数，于是"它会不会读 directory /
+// p_"这个问题只能靠通读函数体回答。
+TlSlave::PermPlan TlSlave::plan_perm(Grow req, Perm cur) {
+  // cap 无条件先定下来。它只由请求方要的权限决定（NtoB 容得下共享 → 探到 B；
   // NtoT / BtoT 要独占 → 探到 N），与要不要 Probe 无关。
   //
-  // 原来只在 need_probe 那一路写 send，于是「不需要 Probe」的两支会把上一条
-  // 事务的 probe_cap 原样留给下一条 —— 与 probe_masters 同一个形状的跨事务
-  // 残留。今天读点（b_chan_tick）恰好只在 need_probe 为真时才跑，所以没发作；
-  // 靠「读点的条件正好等于写点的条件」不算安全，那是下一次改动的陷阱。
-  send = (req == Grow::NtoB) ? Cap::toB : Cap::toN;
-  if (cur == Perm::T) {
-    next = req == Grow::NtoB ? Perm::B : Perm::N;
-    return true;
+  // 原来只在 need_probe 那一路写 send（那时它是个出参），于是「不需要 Probe」
+  // 的两支会把上一条事务的 probe_cap 原样留给下一条 —— 与 probe_masters 同一
+  // 形状的跨事务残留。改成返回结构体之后这类漏写在结构上就不可能了：三个字段
+  // 每条 return 路径都必须给值。
+  const Cap cap = (req == Grow::NtoB) ? Cap::toB : Cap::toN;
+  // manager 自己持 T ⟹ 没有任何 master 持有这条 line ⟹ 直接给，不必 Probe。
+  if (cur == Perm::T)
+    return {false, req == Grow::NtoB ? Perm::B : Perm::N, cap};
+  // 已有共享者、而请求方也只要共享 ⟹ 再加一个 sharer 就行。
+  if (req == Grow::NtoB && cur == Perm::B)
+    return {false, Perm::N, cap};
+  return {true, get_cap_perm(cap), cap};
+}
+
+// a_opcode → 四个固定属性。纯函数，不碰成员（见 slave.h 的 OpPlan 头注）。
+//
+// 起手是一个**全默认**的 OpPlan 而不是靠 switch 覆盖全部枚举子：pkt.opcode 来自
+// 线上，tb 可以注入任意值（义务 11 明令接收侧不得为此 assert），那时一支都不走，
+// 默认值就是实际生效的配置。原来这件事由函数开头一句 `Grow req_grow =
+// Grow::NtoB;` 加上 InflyReq 的成员默认初值分两处承担。
+TlSlave::OpPlan TlSlave::plan_op(OpA opcode, uint8_t param) {
+  OpPlan op;
+  switch (opcode) {
+  case OpA::Get:
+    op.grow = Grow::NtoB;
+    op.opd = OpD::AccessAckData;
+    op.probe_self = true;
+    break;
+  case OpA::Intent:
+    op.grow = Grow::NtoB;
+    op.opd = OpD::HintAck;
+    break;
+  case OpA::PutFullData:
+  case OpA::PutPartialData:
+    op.grow = Grow::NtoT;
+    op.opd = OpD::AccessAck;
+    op.probe_self = true;
+    break;
+  case OpA::LogicalData:
+  case OpA::ArithmeticData:
+    op.grow = Grow::NtoT;
+    op.opd = OpD::AccessAckData;
+    break;
+  case OpA::AcquirePerm:
+    op.grow = static_cast<Grow>(param);
+    op.opd = OpD::Grant;
+    // 唯一用 ProbePerm 的地方：请求方声明整块将被覆写（§9.3.2），所以 holder
+    // 的副本不需要连数据一起回收。义务 15 的另一半由 master 侧对上：它只在
+    // opb == ProbeBlock 时才可能回 ProbeAckData。
+    op.opb = OpB::ProbePerm;
+    break;
+  case OpA::AcquireBlock:
+    op.grow = static_cast<Grow>(param);
+    // Block / Perm 后缀问的是「要不要数据」，不是权限等级（docs/tilelink-
+    // messages.md）：BtoT 的请求方已经有块，回 Grant 就够；NtoB / NtoT 手里
+    // 什么都没有，必须 GrantData。原来这个三目是反的，而 do_a_chan_op() 无论
+    // opd 是哪个都会填 d_data，于是「数据对、opcode 错」——断言 data 的用例
+    // 照样绿，只有断言 opcode 的那几条报红。
+    op.opd = op.grow == Grow::BtoT ? OpD::Grant : OpD::GrantData;
+    break;
   }
-  if (req == Grow::NtoB && cur == Perm::B) {
-    next = Perm::N;
-    return true;
-  }
-  next = get_cap_perm(send);
-  return false;
+  return op;
+}
+
+// 按名赋值而不是 `return {unmap_link(x), unmap_source(x)}`：两个字段同为
+// uint32_t，位置写反不产生任何诊断（见 slave.h 的 SourceHalves 头注）。
+TlSlave::SourceHalves TlSlave::split_source(uint32_t down_source) const {
+  SourceHalves half;
+  half.link = unmap_link(down_source);
+  half.source = unmap_source(down_source);
+  return half;
+}
+
+// 只做构造，见 slave.h 的头注。probe_masters / probe_acked / state / rsp /
+// rsp_ready 一律留默认值 —— 那些是「事务开始之后才产生」的状态，而不是从线上
+// 这条 beat 抄下来的。原来这里有三行显式清零（probe_masters / probe_acked /
+// probe_self），因为那时是往一个复用的成员上逐字段赋值；现在每条事务都是一个新
+// 建的 InflyReq，跨事务残留在结构上就不可能了。
+TlSlave::InflyReq TlSlave::make_req(const ChanA &pkt, const DataPermCtxPtr &pte,
+                                    const OpPlan &op,
+                                    const PermPlan &perm) const {
+  InflyReq r;
+  r.valid = true;
+  const SourceHalves half = split_source(pkt.source);
+  r.m_link = half.link;
+  r.source = half.source;
+  r.addr = pkt.address;
+  r.size = pkt.size;
+  r.pte = pte;
+  r.ready_cycle = cycle_ + latency_n_;
+  // 三个线上字段无条件抄下来，不按 opcode 挑。do_a_chan_op() 用 mask 决定写哪些
+  // byte lane（PutPartialData 的 lane 选择完全来自它）、用 param 查 ALU 操作码。
+  // 原来只在 Put / Atomic 两支里写，别的 opcode 会留着上一条事务的值 —— 今天
+  // 没发作只因为读点的条件恰好等于写点的条件，那是下一次改动的陷阱。
+  r.opa = pkt.opcode;
+  r.mask = pkt.mask;
+  r.data = pkt.data;
+  r.param = pkt.param;
+  // 以下四个来自两份 plan。opa / opd / opb 三个 opcode 缺任何一个的后果都不是
+  // 编译错误：漏 opa 则 do_a_chan_op() 的 switch 全部按 Get 服务（内存不被写、
+  // 返回读出来的旧值）；漏 opb 则 Probe 恒发默认的 ProbeBlock（值恰好合规，所以
+  // 全绿）。
+  r.opd = op.opd;
+  r.opb = op.opb;
+  r.probe_self = op.probe_self;
+  r.req_perm = get_grow_perm(op.grow);
+  r.next_perm = perm.next;
+  r.probe_cap = perm.cap;
+  return r;
 }
 
 /*
   accept 一条 A 请求：在 fly_reqs_ 尾部建一条在途事务，定下响应 opcode / 要不要
   Probe / 探到什么权限；不需要 Probe 的当场把效果与 payload 也算完（义务 10）。
 
-  Probe 的 cap 由请求方要的权限决定（satisfy_req_perm）：
-* 1. Get / Hint（NtoB）—— 容得下共享，探到 B
-* 2. Put / Logic / Arith（NtoT）—— 要独占，探到 N
-  3. AcquireBlock / AcquirePerm —— 按 a_param 的 Grow 决定上面两者之一
+  四步，每步一个名字：定 pte → plan_op（查 opcode 表）→ plan_perm（定权限计划，
+  含 Get 的 cap 特例）→ make_req（建条目）。最后按要不要 Probe 决定初始 state。
+
+  Probe 的 cap 由请求方要的权限决定（plan_perm）：
+    1. Get / Hint（NtoB）—— 容得下共享，探到 B
+    2. Put / Logic / Arith（NtoT）—— 要独占，探到 N
+    3. AcquireBlock / AcquirePerm —— 按 a_param 的 Grow 决定上面两者之一
 */
 void TlSlave::handle_a_chan_cmd(const ChanA &pkt) {
-  // 显式初始化而不是靠 switch 覆盖全部枚举子：pkt.opcode 来自线上，tb 可以
-  // 注入任意值（slave.h 义务 11 明令接收侧不得为此 assert），那时 switch 一支
-  // 都不走，req_grow 会被当成未初始化值喂给 get_grow_perm()。
-  Grow req_grow = Grow::NtoB;
   DataPermCtxPtr pte;
-  Perm cur_perm;
   auto addr = pkt.address;
   auto addr_align = address_align(addr);
-  auto pte_it = pt.find(addr_align);
-  if (pte_it == pt.end()) {
+  auto pte_it = pt_.find(addr_align);
+  if (pte_it == pt_.end()) {
     pte = std::make_shared<DataPermContext>(addr, 0, Perm::T);
-    pt[addr_align] = pte;
+    pt_[addr_align] = pte;
     // 只在整条 beat 都落在 [base_, base_ + bytes_) 内时才回填 line 数据。
     // 范围外地址一律走 denied（义务 3），do_a_chan_op() 已在最前面 return，
     // 这里再去 read() 就是在 mem_ 之外取字节 —— 原来这一句没有守卫，越界读
@@ -165,93 +261,10 @@ void TlSlave::handle_a_chan_cmd(const ChanA &pkt) {
   } else {
     pte = pte_it->second;
   }
-  cur_perm = pte->p;
-  // 逐字段赋值改成「先建一条干净的，再填」：InflyReq 的默认成员初值就是复位值，
-  // 于是不存在「某个字段忘了写、留着上一条事务的值」这一整类 bug（probe_masters
-  // 与 probe_cap 都栽在那上面）。
-  fly_reqs_.emplace_back();
-  // 别名沿用旧成员名（下面几十行都在填它），只是为了让「单在途 → 多在途」这次
-  // 改动的 diff 停在容器上，不散到每一行赋值里。
-  InflyReq &fly_req_ = fly_reqs_.back();
-  fly_req_.valid = true;
-  fly_req_.m_link = unmap_link(pkt.source);
-  fly_req_.source = unmap_source(pkt.source);
-  fly_req_.addr = addr;
-  fly_req_.size = pkt.size;
-  fly_req_.pte = pte;
-  fly_req_.ready_cycle = cycle_ + latency_n_;
-  // do_a_chan_op() 的整个 switch 靠这一行分派。少了它，Put / Atomic / Hint
-  // 全部按 opa 的默认值（Get）服务 —— 内存不被写、返回的是读出来的旧值，而
-  // 且不产生任何编译期或运行期诊断。
-  fly_req_.opa = pkt.opcode;
-  // a_mask 也要存：do_a_chan_op() 用 req.mask 决定写哪些 byte lane，
-  // PutPartialData 的 lane 选择完全来自它。
-  fly_req_.mask = pkt.mask;
-  // data / param 同样无条件存。它们是线上字段而不是「某几个 opcode 才有」的
-  // 派生量；原来只在 Put / Atomic 两支里写，别的 opcode 会留着上一条事务的值。
-  // 今天没发作只因为 do_a_chan_op() 恰好也只在那几支里读 —— 又一处靠「读点的
-  // 条件正好等于写点的条件」维持正确的地方，形状同 probe_cap。
-  fly_req_.data = pkt.data;
-  fly_req_.param = pkt.param;
-  // b_opcode 的默认值：拿回数据总是合规的（ProbeBlock 收 ProbeAck 或
-  // ProbeAckData 都合法，Table 36/37）。唯一的例外在下面的 AcquirePerm 支。
-  // 原来这个字段**从头到尾没有任何一处赋值**，Probe 恒发默认的 ProbeBlock ——
-  // 值恰好合规，所以 b_chan_tick() 读它读了一个从未被写过的字段而全绿。
-  fly_req_.opb = OpB::ProbeBlock;
-  // probe_masters 是「本次事务已经 present 过 Probe 的 holder 集合」，只在
-  // probe_master() 里 set_bit，从不自己归零 —— 而这里是逐字段赋值而非重新
-  // 构造 InflyReq，所以上一条事务的位会原样留给下一条。后果是死锁而不是错值：
-  // is_probe_comp() 立刻为真 ⟹ b_chan_tick() 一条 Probe 都不发，而 state 还停
-  // 在 InChanB（转 InChanD 只发生在 handle_c_chan_cmd() 收到 ProbeAck 时），
-  // 于是 run_until_idle() 耗尽预算。第一轮 Probe 永远是对的，第二轮才开始错。
-  fly_req_.probe_masters = 0;
-  fly_req_.probe_acked = 0;
-  fly_req_.probe_self = false;
-  switch (pkt.opcode) {
-  case OpA::Get:
-    req_grow = Grow::NtoB;
-    fly_req_.opd = OpD::AccessAckData;
-    fly_req_.probe_self = true;
-    break;
-  case OpA::Intent:
-    req_grow = Grow::NtoB;
-    fly_req_.opd = OpD::HintAck;
-    break;
-  case OpA::PutFullData:
-  case OpA::PutPartialData:
-    req_grow = Grow::NtoT;
-    fly_req_.opd = OpD::AccessAck;
-    fly_req_.probe_self = true;
-    break;
-  case OpA::LogicalData:
-  case OpA::ArithmeticData:
-    req_grow = Grow::NtoT;
-    fly_req_.opd = OpD::AccessAckData;
-    break;
-  case OpA::AcquirePerm:
-    fly_req_.opd = OpD::Grant;
-    req_grow = static_cast<Grow>(pkt.param);
-    // 唯一用 ProbePerm 的地方：请求方声明整块将被覆写（§9.3.2），所以 holder
-    // 的副本不需要连数据一起回收。义务 15 的另一半由 master 侧对上：它只在
-    // opb == ProbeBlock 时才可能回 ProbeAckData。
-    fly_req_.opb = OpB::ProbePerm;
-    break;
-  case OpA::AcquireBlock:
-    req_grow = static_cast<Grow>(pkt.param);
-    // Block / Perm 后缀问的是「要不要数据」，不是权限等级（docs/tilelink-
-    // messages.md）：BtoT 的请求方已经有块，回 Grant 就够；NtoB / NtoT 手里
-    // 什么都没有，必须 GrantData。原来这个三目是反的，而 do_a_chan_op() 无论
-    // opd 是哪个都会填 d_data，于是「数据对、opcode 错」——断言 data 的用例
-    // 照样绿，只有断言 opcode 的那几条报红。
-    fly_req_.opd = req_grow == Grow::BtoT ? OpD::Grant : OpD::GrantData;
-    break;
-  }
-  fly_req_.req_perm = get_grow_perm(req_grow);
-
-  auto need_probe = !satisfy_req_perm(req_grow, cur_perm, fly_req_.next_perm,
-                                      fly_req_.probe_cap);
-  if (fly_req_.probe_self)
-    need_probe = true;
+  const Perm cur_perm = pte->p;
+  const OpPlan op = plan_op(pkt.opcode, pkt.param);
+  PermPlan perm = plan_perm(op.grow, cur_perm);
+  const bool need_probe = perm.need_probe || op.probe_self;
   // 线上 Get 触发的 Probe 分两种目标，cap 不同（按目标二选一在 b_chan_tick()
   // 里做）：
   //   * 第三方 holder —— cap = toB（设计文档 §2.3：「Get 前把脏持有者 Probe 到
@@ -260,8 +273,8 @@ void TlSlave::handle_a_chan_cmd(const ChanA &pkt) {
   //   * 请求方自己 —— §9.4 的隐式 cap 是 None，探到 N。
   //
   // probe_cap 这一行今天是**重申**而非改写：Get 在上面映射成 Grow::NtoB，而
-  // satisfy_req_perm() 对 NtoB 给的也是 toB。留着是因为「Get 的 cap」与「NtoB 的
-  // cap」是两件事，下一次动 satisfy_req_perm() 不该顺带改掉 Get 的策略。
+  // plan_perm() 对 NtoB 给的也是 toB。留着是因为「Get 的 cap」与「NtoB 的
+  // cap」是两件事，下一次动 plan_perm() 不该顺带改掉 Get 的策略。
   //
   // next_perm 保持 cur_perm：Get 不给请求方任何权限，manager 自己那份视图
   // （T = 无人持有 / B = 有共享者 / N = 有人持 T）不该因为一次读而变松。停在 N
@@ -273,25 +286,31 @@ void TlSlave::handle_a_chan_cmd(const ChanA &pkt) {
   // 条断言的 perm == B 不可满足。设计方裁定按 §2.3 走 toB，连带
   // CReleaseRaceTest.WireGetDuringEvictionReleaseWindow 的终态断言改成顺序无关的
   // 形态（理由记在该用例里）。
-  if (fly_req_.opa == OpA::Get) {
-    fly_req_.probe_cap = Cap::toB;
-    fly_req_.next_perm = cur_perm;
+  //
+  // 改的是 plan（而不是建好的条目）：make_req() 因此保持"只做构造"，所有策略
+  // 决定都在这一段可见。
+  if (pkt.opcode == OpA::Get) {
+    perm.cap = Cap::toB;
+    perm.next = cur_perm;
   }
-  // probe_todo() != 0 这一项不是优化，是防死锁：satisfy_req_perm() 只看 manager
+
+  fly_reqs_.push_back(make_req(pkt, pte, op, perm));
+  InflyReq &req = fly_reqs_.back();
+  // probe_todo() != 0 这一项不是优化，是防死锁：plan_perm() 只看 manager
   // 自己那一个 Perm，不看 directory 里到底有没有别人。典型触发是「唯一的共享者
   // 自己发 AcquirePerm BtoT」—— manager 的 p 是 B ⟹ 判成要 Probe，可要探的
   // holder 只有请求方自己（probe_master() 一律排除请求方），于是 b_chan_tick()
   // 无事可做、state 永远停在 InChanB。少了它，CPermTest.NtoBtoTFullPath 那一类
   // 升级路径直接超预算，而现象（run_until_idle 超时）离原因很远。
-  if (need_probe && p_.level == Level::C && fly_req_.probe_todo() != 0 &&
+  if (need_probe && p_.level == Level::C && req.probe_todo() != 0 &&
       pkt.opcode != OpA::Intent) {
-    fly_req_.state = ReqState::InChanB;
+    req.state = ReqState::InChanB;
   } else {
-    fly_req_.state = ReqState::InChanD;
+    req.state = ReqState::InChanD;
     // 不需要 Probe ⟹ 效果与响应现在就定下来（义务 10：效果在 accept 时生效）。
     // 需要 Probe 的那一支推迟到 handle_c_chan_cmd() 探完，否则 Grant 会带上
     // ProbeAckData 之前的旧数据。
-    apply_a_op(fly_req_);
+    apply_a_op(req);
   }
 }
 
@@ -390,31 +409,31 @@ void TlSlave::b_chan_tick() {
   // coherence 事务独占在途表（can_accept），所以要探的一定是队首那条。
   if (fly_reqs_.empty())
     return;
-  InflyReq &fly_req_ = fly_reqs_.front(); // 别名，理由同 handle_a_chan_cmd()
+  InflyReq &req = fly_reqs_.front();
   // 三个条件缺一不可：还有没探过的 holder（probe_todo）、上一条 Probe 的
   // ProbeAck 已经回来（!probe_outstanding，§9.2 序列化点）、B 上没有未退休的
   // beat。原来的判据是 `!is_probe_comp()`，它只看「有没有探完」——在第一条
   // Probe 的 ack 还没回来时同样为真，于是 n >= 2 个 holder 时会连发。
-  if (!B.is_valid() && fly_req_.is_valid() &&
-      fly_req_.state == ReqState::InChanB && fly_req_.probe_todo() != 0 &&
-      !fly_req_.probe_outstanding() && !is_probing) {
-    auto probe_id = fly_req_.probe_master();
-    assert(fly_req_.probe_masters);
+  if (!B.is_valid() && req.is_valid() &&
+      req.state == ReqState::InChanB && req.probe_todo() != 0 &&
+      !req.probe_outstanding() && !awaiting_probe_ack_) {
+    auto probe_id = req.probe_master();
+    assert(req.probe_masters);
     B.set_valid();
-    B.signal().address = address_align(fly_req_.addr);
-    // 整条 line 全部 lane。原来是 fly_req_.mask —— 那个字段从未被赋值，恒 0。
+    B.signal().address = address_align(req.addr);
+    // 整条 line 全部 lane。原来是 req.mask —— 那个字段从未被赋值，恒 0。
     B.signal().mask = static_cast<mask_t>((1u << p_.w) - 1u);
-    B.signal().opcode = fly_req_.opb;
+    B.signal().opcode = req.opb;
     B.signal().size = p_.max_size();
-    B.signal().source = map_source(probe_id, fly_req_.source);
-    B.signal().param = (probe_id == fly_req_.m_link)
+    B.signal().source = map_source(probe_id, req.source);
+    B.signal().param = (probe_id == req.m_link)
                            ? static_cast<uint8_t>(Cap::toN)
-                           : static_cast<uint8_t>(fly_req_.probe_cap);
-    is_probing = true;
+                           : static_cast<uint8_t>(req.probe_cap);
+    awaiting_probe_ack_ = true;
   }
 
-  if (fly_req_.is_probe_comp()) {
-    is_probing = false;
+  if (req.is_probe_comp()) {
+    awaiting_probe_ack_ = false;
     B.unset_valid();
     // 探空兜底。accept 那拍目录里确实还有 holder（handle_a_chan_cmd() 的
     // probe_todo() != 0 守卫成立才会进 InChanB），但在 Probe 发出之前那个
@@ -433,9 +452,9 @@ void TlSlave::b_chan_tick() {
     // 状态守卫不能省：收到最后一条 ProbeAck 那一拍 is_probe_comp() 也为真，而
     // handle_c_chan_cmd() 已经转过 InChanD 并 apply 过了，这里再 apply 一次就是
     // 重复执行副作用（多分配一个 sink、一条 ADD 1 加成 2）。
-    if (fly_req_.is_valid() && fly_req_.state == ReqState::InChanB) {
-      fly_req_.state = ReqState::InChanD;
-      apply_a_op(fly_req_);
+    if (req.is_valid() && req.state == ReqState::InChanB) {
+      req.state = ReqState::InChanD;
+      apply_a_op(req);
     }
   }
 
@@ -453,58 +472,58 @@ void TlSlave::b_chan_tick() {
 */
 void TlSlave::handle_c_chan_cmd(const ChanC &pkt) {
   DataPermCtxPtr pte;
-  uint32_t m_link = unmap_link(pkt.source);
-  uint32_t m_source = unmap_source(pkt.source);
+  const SourceHalves half = split_source(pkt.source);
+  const uint32_t m_link = half.link;
+  const uint32_t m_source = half.source;
   uint64_t data = pkt.data;
   // C 通道消息是整条 line（D3），key 与 handle_a_chan_cmd() 必须是**同一把
   // 钥匙**：那边插的是 address_align(addr)，这里原来查的是原始 addr，于是每条
   // Release 都 miss、新建一个 entry，directory 的历史全丢。
   const uint64_t line = address_align(pkt.address);
   auto new_p = get_prune_report_perm(pkt.param);
-  auto pte_it = pt.find(line);
+  auto pte_it = pt_.find(line);
   const mask_t line_mask = static_cast<mask_t>((1u << p_.w) - 1u);
   switch (pkt.opcode) {
   case OpC::ProbeAckData:
   case OpC::ProbeAck: {
-    is_probing = false;
+    awaiting_probe_ack_ = false;
     // ProbeAck 只可能属于队首那条事务（coherence 独占在途表，见 can_accept）。
     // 队空说明对侧发来一条没有对应 Probe 的 ProbeAck —— 那是违规，由 monitor
     // 的 C_ECHO_PROBE 报，接收侧不崩（义务 18）。
     if (fly_reqs_.empty())
       break;
-    InflyReq &fly_req_ = fly_reqs_.front(); // 别名，同上
+    InflyReq &req = fly_reqs_.front();
     if (pkt.opcode == OpC::ProbeAckData) {
-      fly_req_.pte->data = data;
+      req.pte->data = data;
       /* writeback data */
       write(line, data, line_mask);
     }
-    assert(m_source == fly_req_.source);
+    assert(m_source == req.source);
     // 记 ack + 按 c_param 报告的权限维护 directory（细节见
-    // InflyReq::probe_ack）。 这里原来还写了一次 fly_req_.opc —— 那个字段只有
+    // InflyReq::probe_ack）。 这里原来还写了一次 req.opc —— 那个字段只有
     // fly_release_ 那份被 do_release() 读，A 事务这份写完没有任何一处读，删掉。
-    fly_req_.probe_ack(m_link, new_p);
+    req.probe_ack(m_link, new_p);
     // 完成判据换成 is_probe_comp()：既要「没有待探的 holder」也要「没有在途
     // ProbeAck」。原来判的是 `directory 除请求方外为空`，那等于要求每个 holder
     // 都交回 N —— 报 TtoB 的共享者会把它永远卡住（而现在 directory 会留位）。
-    if (fly_req_.is_probe_comp()) {
+    if (req.is_probe_comp()) {
       /* probe ok, change perm and so send grant*/
-      fly_req_.state = ReqState::InChanD;
+      req.state = ReqState::InChanD;
       // 探完才算效果与 payload：Grant{,Data} 要带的是 ProbeAckData 回写之后的
       // 数据。apply_a_op() 里也会写 pte->p = next_perm。
-      apply_a_op(fly_req_);
+      apply_a_op(req);
     }
     break;
   }
   case OpC::ReleaseData:
   case OpC::Release:
     fly_release_.valid = true;
-    fly_release_.opd = OpD::ReleaseAck;
     fly_release_.source = m_source;
     // 下面四行原来都没有，各自的后果：
     //   * size —— ReleaseAck 的 d_size 必须回声 c_size（Table 43，规则
     //     D_ECHO_RELEASEACK）。不设就发默认值 0。
     //   * opc  —— do_release() 用 `req.opc == OpC::ReleaseData` 决定要不要回写
-    //     脏数据。不设就是默认的 ProbeAck，ReleaseData 的数据永远不落内存。
+    //     脏数据。不设就是默认的 Release，ReleaseData 的数据永远不落内存。
     //   * m_link —— do_release() 用它 clr_bit(directory, m_link)。不设恒为 0，
     //     于是无论哪个 master 发 Release，清掉的都是 link 0 的位。
     //   * addr —— do_release() 的回写地址走 pte->addr；这里把它钉在 line 上，
@@ -514,11 +533,11 @@ void TlSlave::handle_c_chan_cmd(const ChanC &pkt) {
     fly_release_.m_link = m_link;
     fly_release_.addr = line;
 
-    if (pte_it != pt.end()) {
+    if (pte_it != pt_.end()) {
       pte = pte_it->second;
     } else {
       pte = std::make_shared<DataPermContext>(line, 0, Perm::T);
-      pt[line] = pte; // 原来新建的 entry 没有存回 pt，下一次访问又是 miss
+      pt_[line] = pte; // 原来新建的 entry 没有存回 pt_，下一次访问又是 miss
     }
     // holder 少了一个。**这里绝不能写 `pte->p = new_p`** —— new_p 是
     // get_prune_report_perm(c_param) 的产物，即**master
@@ -527,7 +546,7 @@ void TlSlave::handle_c_chan_cmd(const ChanC &pkt) {
     // T）。两个命名空间恰好用同一个 enum，混用不产生 任何诊断。
     //
     // 混用的后果是死锁：一条 TtoN 的 Release 把 manager 的权限也写成 N（"有人
-    // 持 T"），于是下一条同 line 的 Acquire 被 satisfy_req_perm() 判成需要
+    // 持 T"），于是下一条同 line 的 Acquire 被 plan_perm() 判成需要
     // Probe，而 directory 里已经没有 holder 可探 —— probe_todo() 恒 0、
     // b_chan_tick() 无事可做、state 永远停在 InChanB。表现是
     // run_until_idle() 超预算，离真正的原因很远。
@@ -539,7 +558,6 @@ void TlSlave::handle_c_chan_cmd(const ChanC &pkt) {
     if (pkt.opcode == OpC::ReleaseData)
       pte->data = data;
     fly_release_.pte = pte;
-    fly_release_.state = ReqState::InChanD;
     fly_release_.ready_cycle = cycle_ + latency_n_;
     break;
   default:
@@ -554,12 +572,15 @@ void TlSlave::c_chan_tick() {
   }
 }
 
-void TlSlave::do_release(InflyReq &req, ChanD &d_sig) {
-  // 每个字段都要驱动，理由同 do_a_chan_op()：d_sig 是常驻信号。
+void TlSlave::do_release(InflyRelease &req, ChanD &d_sig) {
+  // 每个字段都要驱动，理由同 do_a_chan_op()：d_sig 是常驻信号（这里传进来的是
+  // D.signal() 本身，不是 do_a_chan_op() 那样的新建 ChanD）。
   // Table 43：ReleaseAck 的 d_param 与 d_denied 都是 reserved，必须为 0。
   d_sig.source = map_source(req.m_link, req.source);
   d_sig.size = req.size;
-  d_sig.opcode = req.opd;
+  // Release{,Data} 的强制响应只有这一种（Table 43），所以写常量而不是从在途
+  // 条目里取 —— 一个只能取一个值的字段只会让人以为它可配。
+  d_sig.opcode = OpD::ReleaseAck;
   d_sig.denied = false;
   d_sig.corrupt = false;
   d_sig.param = 0;
@@ -655,7 +676,7 @@ void TlSlave::do_a_chan_op(InflyReq &req, ChanD &d_sig) {
     [[fallthrough]];
   case OpA::AcquirePerm:
     d_sig.param = static_cast<uint8_t>(make_cap_perm(req.req_perm));
-    d_sig.sink = sc.alloc();
+    d_sig.sink = sink_pool_.alloc();
     pte->directory = set_bit(pte->directory, req.m_link);
     break;
   default:
@@ -693,12 +714,13 @@ void TlSlave::do_a_chan_op(InflyReq &req, ChanD &d_sig) {
 */
 void TlSlave::d_chan_tick() {
   if (!D.is_valid()) {
-    if (fly_release_.is_valid() && fly_release_.state == ReqState::InChanD &&
-        cycle_ >= fly_release_.ready_cycle) {
+    // 判据只有 valid + 到点：Release 只有「在途」与「退休」两态，原来那个
+    // `state == InChanD` 是 valid 的第二份拷贝（见 InflyRelease 头注）。
+    if (fly_release_.is_valid() && cycle_ >= fly_release_.ready_cycle) {
       D.set_valid();
       do_release(fly_release_, D.signal());
       d_presenting_release_ = true;
-      // 这里原来还有一句 `fly_req_.pte->p = fly_req_.next_perm;` —— 抄自下面那
+      // 这里原来还有一句 `req.pte->p = req.next_perm;` —— 抄自下面那
       // 支，与 Release 无关。Release 的权限在 handle_c_chan_cmd() 里 accept 时
       // 就按 c_param 折算好了；而且自愿 Release 可以在没有任何在途 A 事务时到
       // 来，那时 pte 是空指针。
@@ -720,8 +742,7 @@ void TlSlave::d_chan_tick() {
     if (op == OpD::ReleaseAck) {
       // 退休的是 Release 那条，不是队首的 A 事务。原来这一支落在下面的 else
       // 里，于是一条 ReleaseAck 的握手会把在途 A 事务判成已完成。
-      fly_release_.valid = false;
-      fly_release_.state = ReqState::InChanA;
+      fly_release_.invalidate();
       d_presenting_release_ = false;
     } else if (!fly_reqs_.empty()) {
       if (op == OpD::Grant || op == OpD::GrantData) {
@@ -753,8 +774,9 @@ void TlSlave::e_chan_tick() {
                  present 之后，**任何 latency_n == 0 都退化成 1**。
     d 在 c 前 —— C→D 寄存：ReleaseAck 最早下一拍；Grant 也不与 ProbeAck 同拍。
     b 在 c 前 —— C→B 寄存：下一条 Probe 最早在 ProbeAck 的**下一拍** present
-                 （§9.2 序列化点）。反过来 c_chan_tick() 清掉 is_probing 后，同一
-                 tick 里的 b_chan_tick() 会立刻连发第二条 Probe。
+                 （§9.2 序列化点）。反过来 c_chan_tick() 清掉
+                 awaiting_probe_ack_ 后，同一 tick 里的 b_chan_tick() 会立刻
+                 连发第二条 Probe。
 
   这四条唯一确定 {a,b,c,d} 的顺序为 b → a → d → c。e 放最前：GrantAck 腾出的
   在途表位置本拍即可被 a_chan_tick() 复用（E 优先级最高，A.ready 组合依赖本拍

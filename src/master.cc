@@ -19,13 +19,14 @@ namespace tl {
 
 TlMaster::TlMaster(const LinkParams &p, uint32_t d_buf_depth,
                    uint32_t cap_lines)
-    : p_(p), cap_lines_(cap_lines), tx_index(0),
+    : p_(p), cap_lines_(cap_lines), next_tx_index_(0),
       // source 池的容量就是 o 位能表示的 ID 数（§6.4 值域 [0, 2^o)）。
-      // 原来是 source_ctr 无条件给 64 位、再用 assert(p_.o < 6) 兜住，
+      // 原来这个池子无条件给 64 位、再用 assert(p_.o < 6) 兜住，
       // 等于把值域约束搬到了错误的地方。
-      sc(1u << p.o) {
+      source_pool_(1u << p.o) {
   assert(p_.o >= 1 && p_.o <= 6 && "source pool must fit in uint64_t");
-  assert(cap_lines >= 1 && "cap_lines == 0 leaves nowhere to put a granted line");
+  assert(cap_lines >= 1 &&
+         "cap_lines == 0 leaves nowhere to put a granted line");
   // 义务 3 的那一级 D 输入缓冲是结构性满足的（见 master.h 里删掉 d_buf_depth_
   // 的说明），所以这里只守住「调用方没传 0」这个前提，不再存一个没人读的字段。
   assert(d_buf_depth >= 1 && "master needs at least one D input buffer slot");
@@ -35,13 +36,13 @@ TlMaster::TlMaster(const LinkParams &p, uint32_t d_buf_depth,
 }
 
 bool TlMaster::holds_line(uint64_t line) const {
-  auto it = pt.find(line);
-  return it != pt.end() && it->second->p != Perm::N;
+  auto it = pt_.find(line);
+  return it != pt_.end() && it->second->p != Perm::N;
 }
 
 uint32_t TlMaster::held_lines() const {
   uint32_t n = 0;
-  for (const auto &kv : pt)
+  for (const auto &kv : pt_)
     if (kv.second->p != Perm::N)
       ++n;
   return n;
@@ -56,7 +57,7 @@ void TlMaster::start_release(const DataPermCtxPtr &pte, Perm target) {
   fly_rel_.awaiting_ack = false;
   fly_rel_.line = address_align(pte->addr);
   // Release 的 c_source 是**本地新分配**的，不是任何 Probe 的回声（义务 17）。
-  fly_rel_.source = sc.alloc();
+  fly_rel_.source = source_pool_.alloc();
   fly_rel_.pte = pte;
   fly_rel_.target = target;
   fly_rel_.param = static_cast<uint8_t>(make_prune_perm(pte->p, target));
@@ -73,7 +74,7 @@ void TlMaster::start_release(const DataPermCtxPtr &pte, Perm target) {
 
 bool TlMaster::start_eviction(uint64_t keep_line) {
   DataPermCtxPtr victim;
-  for (const auto &kv : pt) {
+  for (const auto &kv : pt_) {
     if (kv.second->p == Perm::N || kv.first == keep_line)
       continue;
     if (!victim || kv.second->used_cycle < victim->used_cycle)
@@ -91,7 +92,7 @@ bool TlMaster::start_eviction(uint64_t keep_line) {
 void TlMaster::handle_release_ack() {
   fly_rel_.pte->p = fly_rel_.target;
   fly_rel_.pte->dirty = false;
-  sc.free(fly_rel_.source);
+  source_pool_.free(fly_rel_.source);
   fly_rel_.invalidate();
 }
 
@@ -116,7 +117,7 @@ const std::vector<Rsp> &TlMaster::done() const { return done_; }
 // 按 d_source 找在途事务（§6.4：d_source 必须回声某条在途请求的 a_source）。
 // 找不到返回 nullptr —— 那是对侧违规，报违规是 monitor 的事（D_SOURCE_ECHO），
 // 接收侧不崩（取向同 d_chan_tick 里那段说明）。
-TlMaster::MasterInFlightReq *TlMaster::find_req(uint32_t source) {
+TlMaster::MasterInFlightReq *TlMaster::find_req_by_source(uint32_t source) {
   for (auto &r : fly_reqs_)
     if (r.is_valid() && r.source == source)
       return &r;
@@ -134,7 +135,7 @@ bool TlMaster::has_coherent_req() const {
   return false;
 }
 
-Rsp TlMaster::handle_d_cmd(MasterInFlightReq &req, const ChanD &pkt) {
+void TlMaster::handle_d_cmd(MasterInFlightReq &req, const ChanD &pkt) {
   Rsp rsp;
   auto pte = req.pte;
   rsp.opcode = pkt.opcode;
@@ -170,7 +171,7 @@ Rsp TlMaster::handle_d_cmd(MasterInFlightReq &req, const ChanD &pkt) {
   case OpD::AccessAckData:
   case OpD::HintAck:
   case OpD::ReleaseAck:
-    sc.free(req.source);
+    source_pool_.free(req.source);
     // 只标失效，容器里的位置留给 d_chan_tick() 统一清理：这里 req 是队列元素的
     // 引用，当场 erase 会让引用悬空（后面还要读它）。
     req.invalidate();
@@ -190,7 +191,6 @@ Rsp TlMaster::handle_d_cmd(MasterInFlightReq &req, const ChanD &pkt) {
     break;
   }
   done_.push_back(rsp);
-  return rsp;
 }
 
 /*
@@ -218,7 +218,7 @@ void TlMaster::a_chan_tick() {
     // `!pending_req_.empty()`，present 到 fire 之间没有任何一处动这个 queue，
     // 所以**本层驱动的**握手在 fire 那拍队首必然还在 —— 守卫对合法流量是纯粹的
     // no-op，只在「握手不是本层驱动的」那种情况下跳过退休，取向同下面
-    // d_chan_tick() 的 find_req() == nullptr 守卫。
+    // d_chan_tick() 的 find_req_by_source() == nullptr 守卫。
     //
     // 不补的后果是 UB 而不是错值，而且只有 ASan 看得见：空 queue 上 pop() 之后
     // `!pending_req_.empty()` 返回真、`front()` 取到未初始化内存，于是
@@ -245,7 +245,7 @@ void TlMaster::a_chan_tick() {
   //     拿崩溃兜底。§6.4：响应被接受那一周期 source 仍算在途，归还发生在
   //     handle_d_cmd()（retire 拍，即 d_cycle + 1），所以池空是真的满了。
   if (!A.is_valid() && !pending_req_.empty() && !fly_rel_.is_valid() &&
-      !has_coherent_req() && sc.has_free()) {
+      !has_coherent_req() && source_pool_.has_free()) {
     Txn &tx = pending_req_.front();
     // 两种「先发 Release，本拍不 present A」的情形。都靠上面那个
     // !fly_rel_.is_valid() 守卫等 ReleaseAck 回来再继续。
@@ -254,8 +254,8 @@ void TlMaster::a_chan_tick() {
       if (!fly_reqs_.empty())
         return;
       const uint64_t want_line = address_align(tx.address);
-      auto it = pt.find(want_line);
-      const Perm cur = (it == pt.end()) ? Perm::N : it->second->p;
+      auto it = pt_.find(want_line);
+      const Perm cur = (it == pt_.end()) ? Perm::N : it->second->p;
       // (1) Grow 参数对齐。a_param 是**迁移**而不是目标：NtoB / NtoT 断言"我现在
       //     是 N"，BtoT 断言"我现在是 B"（Table 31/32，规则 COH_GROW_LEGAL）。
       //     手里已经有更多权限时，那条 Acquire 上线就是撒谎 —— 合法的做法是先
@@ -276,34 +276,48 @@ void TlMaster::a_chan_tick() {
           start_eviction(want_line))
         return;
     }
+    // a_mask 一律走 types.h 的 active_mask()：它带 4 条前提 assert（w 是 2 的幂、
+    // w <= mask_t 位宽、size <= max_size、address 按 size 对齐）。这里曾有一份
+    // 名为 make_bit_mask 的第二实现，零 assert 且 size 参数的单位是字节而非
+    // log2 —— 两个单位约定共存正是本仓库最想消灭的静默假绿来源。
     if (tx.opcode != OpA::PutPartialData)
       tx.mask = active_mask(p_, tx.address, tx.size);
-    tx.source = sc.alloc();
+    tx.source = source_pool_.alloc();
 
     DataPermCtxPtr pte;
     const uint64_t addr_aligned = address_align(tx.address);
-    auto pte_it = pt.find(addr_aligned);
-    if (pte_it == pt.end()) {
-      // TODO: currently we have infinite pt
+    auto pte_it = pt_.find(addr_aligned);
+    if (pte_it == pt_.end()) {
+      // TODO: currently we have infinite pt_
       pte = std::make_shared<DataPermContext>(addr_aligned, tx.data, Perm::N);
       // 存 pte，不是在途事务的 pte —— 后者此刻还是**上一条**请求的 entry（首条
       // 请求时是空 shared_ptr）。存错的后果不在这里发作：下一条命中同一 line
-      // 的请求会从 pt 里取回那个空指针，然后 handle_d_cmd() 的
+      // 的请求会从 pt_ 里取回那个空指针，然后 handle_d_cmd() 的
       // `pte->data = pkt.data` 往空指针写。ASan：
       //   SEGV on unknown address 0x8 ... WRITE ... master.cc in handle_d_cmd
-      pt[addr_aligned] = pte;
+      pt_[addr_aligned] = pte;
     } else {
       pte = pte_it->second;
     }
 
-    fly_reqs_.emplace_back(tx.address, tx.source, tx.mask, tx.size, tx_index++,
-                           pte);
+    // 「先建一条干净的、再逐字段按名填」，形状与 TlSlave::handle_a_chan_cmd()
+    // 一致。原来这里走一个 6 位置参数的构造函数 + 一行补 opa，其中三个参数
+    // （addr / mask / size）存进去从来没人读，而 (addr, source) 相邻两个整数
+    // 写反不产生任何诊断。
+    //
+    // valid 必须显式置位：类内默认初值是 false（那是复位值），原来由构造函数的
+    // `valid(true)` 承担。漏掉它 idle() 会立刻返回真、find_req_by_source() 找不到这一条。
+    fly_reqs_.emplace_back();
+    MasterInFlightReq &req = fly_reqs_.back();
+    req.valid = true;
+    req.source = tx.source;
+    req.tx_index = next_tx_index_++;
+    req.pte = pte;
     // next_state() 用 opa 决定 D 之后要不要进 InChanE：
     //   if (opa == AcquireBlock || opa == AcquirePerm) state = InChanE;
     // 少了这一行该条件恒假 ⟹ 收到 Grant 后永远不进 E ⟹ GrantAck 一条都不发
-    // （义务 13）。不走构造函数是因为它已经有 6 个位置参数，再加一个同类型的
-    // 只会让「哪个是哪个」更难看出来（本仓库对位置初始化的一贯警惕）。
-    fly_reqs_.back().opa = tx.opcode;
+    // （义务 13）。
+    req.opa = tx.opcode;
     // LRU 时间戳。start_eviction() 拿它选牺牲者；不打这一下，替换策略退化成
     // 「unordered_map 的遍历顺序」，同一份激励换个 libstdc++ 版本就换个受害者。
     pte->used_cycle = cycle_;
@@ -330,7 +344,7 @@ void TlMaster::b_chan_tick() {
   if (B.fire()) {
     auto pkt = B.get_signal();
     auto ask_perm = get_cap_perm(static_cast<Cap>(pkt.param));
-    // 这里原来是 `assert(pte_it != pt.end())` + `assert(ask_perm <= old_perm)`，
+    // 这里原来是 `assert(pte_it != pt_.end())` + `assert(ask_perm <= old_perm)`，
     // 两条都违反义务 15/18 的取向：B 是接收侧，「探一条本 master 没有的 line」
     // 或「探一个比当前权限更高的 cap」都该由 monitor / coh checker 报违规，接收
     // 侧不该崩（slave.h 义务 11 是同一类事故的先例）。
@@ -339,18 +353,26 @@ void TlMaster::b_chan_tick() {
     // 在线上交错时（§9.2 Figure 30 的撞车），Probe 到达时本地权限可能已经落到
     // N。spec 给的答案不是崩，是回一条不收缩的 Report（NtoN / BtoB），由下面
     // c_chan_tick() 的 `want >= cur ⟹ Report` 分支产出。
-    auto pte_it = pt.find(address_align(pkt.address));
+    auto pte_it = pt_.find(address_align(pkt.address));
     DataPermCtxPtr pte;
-    if (pte_it == pt.end()) {
+    if (pte_it == pt_.end()) {
       pte = std::make_shared<DataPermContext>(address_align(pkt.address), 0,
                                               Perm::N);
-      pt[address_align(pkt.address)] = pte;
+      pt_[address_align(pkt.address)] = pte;
     } else {
       pte = pte_it->second;
     }
 
-    fly_prob_req_ =
-        MasterInFlightProbe(pkt.address, pkt.source, pkt.mask, pkt.size, pte);
+    // 先整体复位再逐字段填。**复位那一步不能省**：fly_prob_req_ 是复用的成员，
+    // 漏掉会让上一条 Probe 的 opc / data 留给下一条（形状同 slave 侧
+    // probe_masters 那个跨事务残留 bug）。原来这一步由构造函数的返回值赋值
+    // 顺带完成，代价是一个 5 位置参数、其中 mask 存了没人读的构造函数。
+    fly_prob_req_ = MasterInFlightProbe();
+    fly_prob_req_.valid = true;
+    fly_prob_req_.addr = pkt.address;
+    fly_prob_req_.source = pkt.source;
+    fly_prob_req_.size = pkt.size;
+    fly_prob_req_.pte = pte;
     fly_prob_req_.opb = pkt.opcode;
     fly_prob_req_.ask_perm = ask_perm;
   }
@@ -446,7 +468,7 @@ void TlMaster::c_chan_tick() {
      结构性满足。
   2. fire 之后按 opcode 分流：
     2.1 ReleaseAck —— 属于 fly_rel_，与 A 事务的在途表无关
-    2.2 其余按 d_source 找在途条目（find_req）：Grant{,Data} 之后还要回 GrantAck，
+    2.2 其余按 d_source 找在途条目（find_req_by_source）：Grant{,Data} 之后还要回 GrantAck，
         条目留到 E 通道；其他响应当场退休并归还 source
     2.3 每条响应都追加一项 done()，权限/数据折算进 pte
 */
@@ -472,7 +494,7 @@ void TlMaster::d_chan_tick() {
     if (pkt.opcode == OpD::ReleaseAck) {
       if (fly_rel_.is_valid() && fly_rel_.awaiting_ack)
         handle_release_ack();
-    } else if (MasterInFlightReq *req = find_req(pkt.source)) {
+    } else if (MasterInFlightReq *req = find_req_by_source(pkt.source)) {
       // cycle_ - 1：见 handle_d_cmd() 里对三个周期字段的说明。cycle_ == 0 时
       // D.fire() 不可能为真（本拍之前没人驱动过 D.valid / D.ready）。
       assert(cycle_ > 0 && "D handshake cannot be observed on cycle 0");
@@ -494,7 +516,7 @@ void TlMaster::e_chan_tick() {
     // （has_coherent_req），所以队里那条 InChanE 的就是它。
     for (auto it = fly_reqs_.begin(); it != fly_reqs_.end(); ++it) {
       if (it->state == ReqState::InChanE) {
-        sc.free(it->source);
+        source_pool_.free(it->source);
         fly_reqs_.erase(it);
         break;
       }

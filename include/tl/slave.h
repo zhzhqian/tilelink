@@ -114,10 +114,16 @@ namespace tl {
 
 class TlSlave {
   struct InflyReq {
+    // 只有默认构造。原来还有一个 `(addr, mask, source, pte)` 的四参构造函数，
+    // 全仓零调用（建条目的唯一路径是 handle_a_chan_cmd() 的无参
+    // emplace_back()），而它的参数顺序与 master 侧同族结构**恰好相反**
+    // （那边是 addr, source, mask）—— 两个纯整数位置互换，写反不产生任何诊断。
+    // 留一个死的、顺序还相反的构造函数，等于给下一个人埋一颗雷。
     InflyReq() {}
-    InflyReq(uint64_t addr, mask_t mask, uint32_t source, DataPermCtxPtr pte)
-        : valid(true), addr(addr), mask(mask), source(source), pte(pte) {}
-    bool is_valid() { return valid; }
+    // const：少了它，任何想 const 的 TlSlave 成员函数都读不到在途表 ——
+    // can_accept() const 只能绕开这个访问器去直接查 r.state。master 侧两个同名
+    // 函数一直是 const。
+    bool is_valid() const { return valid; }
 
     // ---- Probe 轮次的三个判据（§9.2 序列化点，义务 13）----
     //
@@ -200,9 +206,46 @@ class TlSlave {
     Cap probe_cap = Cap::toN;
     OpA opa = OpA::Get;
     OpB opb = OpB::ProbeBlock;
-    OpC opc = OpC::ProbeAck;
+    // 这里原来还有一个 `OpC opc`：handle_c_chan_cmd() 曾经给它赋值，而 A 事务
+    // 这份从来没有任何一处读（读点只有 do_release()，它拿的是 fly_release_
+    // 那份）。赋值先被删掉，字段随这次拆分一起删——A 事务不发 C 通道消息，
+    // 它没有 c_opcode 可言。
     OpD opd = OpD::AccessAck;
     ReqState state = ReqState::InChanA;
+  };
+
+  // 在途自愿 Release（义务 14 / 17）。
+  //
+  // 从 InflyReq 里拆出来的：那个结构同时扛着 A 事务与 Release 两个角色，而
+  // Release 用不到它二十多个字段里的十三个（probe_masters / probe_acked /
+  // probe_self / probe_cap / req_perm / next_perm / rsp / rsp_ready / opa /
+  // opb / mask / data / param）。代价不只是浪费：probe_todo() / probe_ack() /
+  // is_probe_comp() 三个成员函数会解引用 pte，而自愿 Release 可以在完全没有
+  // 在途 A 事务时到来 —— 对 fly_release_ 调用它们是空指针解引用，唯一挡住这
+  // 件事的是「今天没人这么调」。拆开之后类型系统挡住它。
+  //
+  // 没有 state 字段：Release 只有「在途」与「退休」两态，`valid` 已经表达完。
+  // 原来同时维护 valid 与 state == InChanD 两个位，两处读写永远成对出现
+  // （handle_c_chan_cmd 置、d_chan_tick 清），是同一个真相的两份拷贝。
+  //
+  // 没有 opd 字段：Release{,Data} 的强制响应只有 ReleaseAck 一种（Table 43），
+  // do_release() 直接写常量，不留一个只能取一个值的字段。
+  struct InflyRelease {
+    bool is_valid() const { return valid; }
+    void invalidate() { valid = false; }
+    bool valid = false;
+    // 最早可发的周期（accept + latency_n）。语义同 InflyReq::ready_cycle。
+    uint64_t ready_cycle = 0;
+    // 发起方 link 与它的**上游** source（拆分后的两半）：d_source 要用
+    // map_source() 拼回去，directory 位号用 link。
+    uint32_t m_link = 0;
+    uint32_t source = 0;
+    uint8_t size = 0;
+    // 对齐后的 line 起点（回写地址）。
+    uint64_t addr = 0;
+    // Release 还是 ReleaseData —— do_release() 靠它决定要不要落脏数据。
+    OpC opc = OpC::Release;
+    DataPermCtxPtr pte;
   };
 
 public:
@@ -272,12 +315,12 @@ public:
   //
   // 这条 private 线是刻意的：上面公开的东西恰好是 tb 真正用到的全部——五个
   // 端口、poke/peek、dump_mem、tick、kMinAtomicSize（scoreboard 读它当门槛）。
-  // 曾经这条线在 `public:` 之后就没有了，于是内部状态机（fly_req_ /
+  // 曾经这条线在 `public:` 之后就没有了，于是内部状态机（fly_reqs_ /
   // fly_release_）、内存后门（read/write）和五个 *_chan_tick 全部敞开。
   //
   // 为什么这值得管：同一个仓库的 TlXbar 是反例——channel 模板私有 +
   // friend TlXbar，只暴露端口访问器。两个 DUT 的边界不一致，读代码的人得
-  // 分别记住哪个能碰哪个不能。而一旦 tb 里出现一句 slave_->fly_req_.xxx，
+  // 分别记住哪个能碰哪个不能。而一旦 tb 里出现一句 slave_->fly_reqs_.front()，
   // 参考模型就和 DUT 内部状态耦上了，那正是本项目 tb/DUT 分工要禁止的事
   // （CLAUDE.md「参考模型与 DUT 共用实现等于让被测者自己出考卷」）。
   // ------------------------------------------------------------------
@@ -292,7 +335,10 @@ private:
   void handle_c_chan_cmd(const ChanC &pkt);
 
   void do_a_chan_op(InflyReq &req, ChanD &d_sig);
-  void do_release(InflyReq &req, ChanD &d_sig);
+  // 注意两个 do_* 的 d_sig 别名契约相反，签名看不出来：本函数拿的是 D 端口的
+  // 常驻信号（D.signal()），所以「每个字段都要驱动」对它是必需的；
+  // do_a_chan_op() 拿的是 req.rsp，那是 emplace_back() 新建的、字段全有默认初值。
+  void do_release(InflyRelease &req, ChanD &d_sig);
   // 在 accept（或探完）那一拍一次算完响应 + 落内存副作用，见 InflyReq::rsp。
   void apply_a_op(InflyReq &req);
   // 本拍能不能再收一条 A 请求。
@@ -324,8 +370,32 @@ private:
   // 调用点一个传 `1U << req.size`、一个传 `p_.w`，都是字节数——名字是唯一
   // 说错了的东西。本文件凡字节数一律叫 bytes。
   bool range_valid(uint64_t start, uint64_t bytes) const {
+    // 先查回绕。`start + bytes` 在 start 接近 2^64 时绕回一个小值，于是一个
+    // 明显在区间外的地址会被判成**合法**，然后 read() / write() 拿着它去索引
+    // mem_ —— 那两个函数自己的 assert 会拦住（本仓库刻意的响亮失败），但诊断
+    // 指向的是 read()，真正的错在这里。a_address 来自线上、tb 可以注入任意值，
+    // 所以这不是"理论上的"输入。
+    if (start + bytes < start)
+      return false;
     return start >= base_ && (start + bytes) <= (base_ + bytes_);
   }
+
+  // atomic 的两个运算宽度。取了别名而不是在下面两个 wrapper 里写死 int32_t /
+  // int64_t，是为了让 kMinAtomicSize 能和它们钉在一起（见紧接着的
+  // static_assert）—— 那个公开常量是 scoreboard 的判据，而 DUT 真正执行的门槛
+  // 是 sizeof(Narrow)。两个数字分开写，改一个忘了另一个就是**参考模型比 DUT
+  // 宽松**，最坏方向的静默假绿：scoreboard 期望成功，slave 回 denied。
+  //
+  // 有符号/无符号的差别是本质的：MIN/MAX 要按 int32 比较，XOR/AND 不在乎。
+  using ArithNarrow = int32_t;
+  using ArithWide = int64_t;
+  using LogicNarrow = uint32_t;
+  using LogicWide = uint64_t;
+  static_assert(sizeof(ArithNarrow) == sizeof(LogicNarrow),
+                "两族 atomic 的窄宽必须一致，否则 kMinAtomicSize 说不清是哪个");
+  static_assert((1u << kMinAtomicSize) == sizeof(ArithNarrow),
+                "kMinAtomicSize 必须等于 log2(窄宽字节数)：它是 scoreboard 的"
+                "判据，而 atomic_apply() 的实际门槛是 sizeof(Narrow)");
 
   // ArithmeticData / LogicalData 的唯一实现是 atomic_apply()（见下）。这两个
   // 只是把「窄宽按有符号还是无符号算」这一个差异定下来的一行 wrapper。
@@ -335,13 +405,14 @@ private:
   // 改叫 bytes —— 单位混用不产生任何编译期诊断。
   bool handle_arith_op(uint64_t op_a, uint64_t op_b, uint64_t &res, mask_t mask,
                        uint32_t bytes, AriOp subop) {
-    return atomic_apply<int32_t, int64_t>(op_a, op_b, res, mask, bytes, subop);
+    return atomic_apply<ArithNarrow, ArithWide>(op_a, op_b, res, mask, bytes,
+                                                subop);
   }
 
   bool handle_log_op(uint64_t op_a, uint64_t op_b, uint64_t &res, mask_t mask,
                      uint32_t bytes, LogOp subop) {
-    return atomic_apply<uint32_t, uint64_t>(op_a, op_b, res, mask, bytes,
-                                            subop);
+    return atomic_apply<LogicNarrow, LogicWide>(op_a, op_b, res, mask, bytes,
+                                                subop);
   }
 
   bool is_arith_op_valid(uint8_t op) {
@@ -427,6 +498,18 @@ private:
     // 现在从 sizeof 与 p_.w 推出来，w 改了不用回来改这一行。
     if (bytes != sizeof(Narrow) && bytes != p_.w)
       return false;
+    // 比 Narrow 还窄的操作数一律 denied。**这一条不是冗余**：上面那个判据在
+    // `bytes == p_.w` 这一支上会放过任何等于总线宽的宽度，于是 p_.w <= 2 时
+    // 一条 2 字节的 ADD 能通过，然后落到下面的窄路径上用 int32_t 去算 ——
+    // 把邻居两个字节一起算进 MIN/MAX 的比较里，结果错得毫无诊断。
+    //
+    // 选 return false（→ 调用方翻成 d_denied）而不是 assert(p_.w >= 4)：
+    // denied 是一个**合法的协议响应**，而 w == 2 的链路跑 UL 流量完全正常，
+    // 没有理由让 TlSlave 的构造函数拒绝一个只是不支持 atomic 的配置。这与
+    // 本函数返回值的既有语义一致 —— 返回 false 表示"本 slave 不支持该组合"，
+    // 是实现能力边界而非协议约束。
+    if (bytes < sizeof(Narrow))
+      return false;
     if (mask == 0)
       return false;
     // mask 必须恰好是 bytes 个连续位、按 bytes 自然对齐。原来写死
@@ -464,9 +547,18 @@ private:
   uint32_t up_o_;
   uint64_t cycle_ = 0;
   std::vector<uint8_t> mem_;
+  // 已经 present 过一条 Probe、还在等它的 ProbeAck ⟹ 本拍不得再探下一个 holder
+  // （§9.2 序列化点）。名字与 MasterRelease::awaiting_ack 同构：那个字段编码的
+  // 是同一件事（已上线、在等 ack）。
+  //
+  // 和 InflyReq::probe_outstanding() 有一处不重合，这是它存在的理由：本标志在
+  // handle_c_chan_cmd() 里清在 `fly_reqs_.empty()` 守卫**之前**，所以一条没有
+  // 对应 Probe 的无主 ProbeAck（对侧违规，由 monitor 的 C_ECHO_PROBE 报，接收侧
+  // 不崩）也能把它解开，不会把 B 通道永久卡死。
+  //
   // 默认成员初值而不是构造函数初始化列表：写在列表里必须排在 mem_ 之后（成员按
   // **声明**顺序初始化，与列表顺序无关），否则 -Wreorder。跟 cycle_ 同一形状。
-  bool is_probing = false;
+  bool awaiting_probe_ack_ = false;
 
   // 在途请求（A 通道事务，按 accept 顺序）与在途自愿 Release。两者独立，因为
   // Release 是 master 主动发起的、可以和一条 Acquire 事务撞车（义务 14）。
@@ -475,7 +567,7 @@ private:
   // depth_ 没有任何一处读它（义务 2 整条是死的），链路被串行成每条
   // ~latency_n + 3 拍。响应按 FIFO 出队（义务 2 明示本轮不做乱序）。
   std::deque<InflyReq> fly_reqs_;
-  InflyReq fly_release_;
+  InflyRelease fly_release_;
   // 上一拍 D 上 present 的是 ReleaseAck 而不是 A 事务的响应。can_accept() 要用
   // 它区分「head 这一拍腾出位置」与「腾出位置的是 Release」；OutPort 没有读自身
   // signal 的访问器（那是 InPort 的 get_signal），所以记一个位。
@@ -486,10 +578,10 @@ private:
   // key 是 address_align() 之后的 beat 起点。**插入与查找必须用同一把钥匙** ——
   // 一处用对齐地址、一处用原始地址会让每次访问都 miss，于是每条请求新建一个
   // entry，directory 永远只记得最后一个 holder。
-  std::unordered_map<uint64_t, DataPermCtxPtr> pt;
+  std::unordered_map<uint64_t, DataPermCtxPtr> pt_;
 
   // d_sink 空闲池，值域 [0, 2^i)（§6.4）。
-  source_ctr sc;
+  IdPool sink_pool_;
 
   // 删掉的死成员，留一行说明避免再被加回来：
   //   * b_req_q / d_req_q（std::queue<BChanReqList/DChanReqList>）—— 零引用；
@@ -500,6 +592,8 @@ private:
   //   * std::unordered_map<uint64_t, uint8_t> directory —— 零引用，而且和真正
   //     在用的 DataPermContext::directory 撞名：grep "directory" 会同时命中
   //     一个死成员和一个活字段，是最难查的那种同名。
+  //   * InflyReq::opc —— A 事务这份零读，随 InflyRelease 的拆分一起删（见该
+  //     结构头注）。
 
   // 重映射公式（义务 9）。私有：testbench 侧的 checker 必须自己实现一份，
   // 不得调用这里——参考模型与 DUT 共用实现等于让被测者自己出考卷（设计文档
@@ -518,16 +612,70 @@ private:
   uint32_t unmap_source(uint32_t down_source) const {
     return down_source & ((1u << up_o_) - 1u);
   }
-  bool satisfy_req_perm(Grow req, Perm cur, Perm &next, Cap &send);
+  // 一条 Acquire/隐式请求要怎么服务：要不要先 Probe、探到什么权限、manager
+  // 自己那份权限服务后取什么值。
+  //
+  // 三个字段一次返回，而不是「bool 返回值 + 两个出参」。原来的签名是
+  //   bool satisfy_req_perm(Grow req, Perm cur, Perm &next, Cap &send);
+  // 调用点必须写 `auto need_probe = !satisfy_req_perm(...)` —— 一个名为"满足
+  // 请求权限"的函数，返回值要取反才有意义，另外两个结果藏在参数里，读的人得
+  // 先进函数体才知道哪个是输入哪个是输出。
+  //
+  // 三个字段类型互不相同（bool / Perm / Cap），所以位置聚合初始化写反会**编译
+  // 不过**，不是本仓库最怕的静默出错——这也是这里敢用聚合初始化的前提。
+  struct PermPlan {
+    bool need_probe;
+    Perm next; // manager 自己对这条 line 的权限（T = 无人持有 / B = 有共享者）
+    Cap cap;   // 要把 holder 探到什么权限
+  };
+  static PermPlan plan_perm(Grow req, Perm cur);
 
-  // TODO(impl): 以下状态需要实现者补齐——
-  //   * 在途队列（FIFO）：{ChanD 预构造响应, ready_cycle}
-  //   * 当前正在 present 的 D beat（被拒后需保持/重新 present）
-  //   * TL-C：directory（义务 12）、per-line 事务状态机（义务 13）、
-  //     在途 Probe 表 {sink-less：(重映射 source, address) -> 期望 ack 数}、
-  //     在途 Grant 表 {d_sink -> line}（义务 13 的 GrantAck 等待）、
-  //     sink 空闲池（值域 [0, 2^i)）、B 输出寄存（寄存化生成）、
-  //     撞车收纳的 Release/ProbeAck 交错缓冲（义务 14）
+  // a_opcode 决定的四个固定属性 —— 「这条请求要回什么 opcode、要用哪种 Probe、
+  // 折算成哪个 Grow、要不要连请求方自己一起探」。
+  //
+  // 抽成纯函数（形状同 plan_perm）的两个收益：
+  //   * handle_a_chan_cmd() 里那个 20 行的 switch 原来同时在做三件事——查这张
+  //     表、往在途条目里写字段、算权限计划。分开之后每件事各有一个名字。
+  //   * 这张表现在**可以被单测直接打**。它此前只能靠整条链路间接验证，而
+  //     AcquireBlock 那一支的 Grant / GrantData 三目曾经是反的，只有断言
+  //     opcode 的那几条用例报红（断言 data 的照样绿）。
+  //
+  // 四个字段都有默认初值，而且默认值必须**恰好等于** switch 一支都不走时的取值
+  // ——a_opcode 来自线上，tb 可以注入任意值（义务 11 明令接收侧不得为此
+  // assert），那时这些默认值就是实际生效的配置。
+  struct OpPlan {
+    OpD opd = OpD::AccessAck;
+    OpB opb = OpB::ProbeBlock; // 拿回数据总是合规的（Table 36/37）
+    Grow grow = Grow::NtoB;
+    bool probe_self = false; // 隐式 cap：连请求方自己也要探（义务 16）
+  };
+  static OpPlan plan_op(OpA opcode, uint8_t param);
+
+  // 重映射后的 down_source 拆成两半。
+  //
+  // unmap_link() 与 unmap_source() 永远成对调用（原来两个调用点都是紧挨着的
+  // 两行），而 `link` 与 `source` 同为 uint32_t —— 两行写反不产生任何诊断，
+  // 后果是 directory 位号与 Probe 的 b_source 全错。合成一个函数并不消灭这个
+  // 危险，而是把它**收进这三行**：全仓只剩一处需要盯"哪一半是哪一半"，而且
+  // 那一处是按名赋值的。顺带把 up_o_ 的使用点从 3 处降到 1 处。
+  struct SourceHalves {
+    uint32_t link = 0;
+    uint32_t source = 0; // 上游 source（拆分点是 up_o_，不是 p_.o）
+  };
+  SourceHalves split_source(uint32_t down_source) const;
+
+  // 建一条在途 A 事务。**只做构造**：单一出口、不碰任何成员状态（除了读
+  // cycle_ / latency_n_ / up_o_），所有决策都由调用方以 OpPlan / PermPlan 的
+  // 形式传进来。
+  //
+  // 逐字段赋值本身没有消失，但被关进了一个名字就叫"建条目"的函数里，于是
+  // handle_a_chan_cmd() 的主体塌成四步：定 pte → 查表 → 定权限计划 → 建条目。
+  // 「某个字段忘了写」这类 bug 也从"读整个 accept 路径"变成"读这一个函数"。
+  //
+  // 返回值而非出参：出参版本没法保证"每条路径都给了值"，而这正是 probe_cap 与
+  // probe_masters 两个 bug 的形状。
+  InflyReq make_req(const ChanA &pkt, const DataPermCtxPtr &pte,
+                    const OpPlan &op, const PermPlan &perm) const;
 };
 
 } // namespace tl

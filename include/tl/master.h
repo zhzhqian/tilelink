@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert> // next_state() 的非法态断言；不靠 types.h 传递进来
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -105,28 +106,39 @@ namespace tl {
 //     （取向同义务 9：assert 只加在主动发起侧）。
 
 class TlMaster {
+  // 在途 A 事务。
+  //
+  // 没有参数化构造函数：原来有一个 6 位置参数的
+  // `(addr, source, mask, size, tx_index, pte)`，其中 addr / mask / size 三个
+  // 是"存进去再没人读"，而 (addr, source) 与 (mask, size) 两对相邻整数写反不
+  // 产生任何诊断。a_chan_tick() 的调用点当年就已经绕开它给 opa 单独赋值，注释
+  // 里写着"不走构造函数是因为它已经有 6 个位置参数" —— 那是承认了问题却留着
+  // 工具。现在统一成 `emplace_back()` + 逐字段按名赋值，形状与
+  // TlSlave::handle_a_chan_cmd() 一致。
   struct MasterInFlightReq {
-
-    MasterInFlightReq(){};
-    MasterInFlightReq(uint64_t addr, uint32_t source, mask_t mask, uint8_t size,
-                      uint32_t tx_index, DataPermCtxPtr pte)
-        : valid(true), source(source), addr(addr), mask(mask), size(size),
-          tx_index(tx_index), pte(pte) {}
     void invalidate() { valid = false; }
     bool is_valid() const { return valid; }
     void set_a_fire_cycle(uint64_t cycle) { a_cycle = cycle; }
     void set_d_fire_cycle(uint64_t cycle) { d_cycle = cycle; }
+    // A 事务的状态机只有三态两迁：
+    //   InChanA --(A 握手)--> InChanD --(D 握手)--> InChanE（仅 Acquire）
+    //                                            \-> InChanA（其余，即退休）
+    //
+    // 这里原来还有 `InChanB -> InChanC` 与 `InChanC -> InChanA` 两支，都是死
+    // 代码：master 侧的 B/C 流量（收 Probe、回 ProbeAck）走的是另一个结构
+    // MasterInFlightProbe，那个结构连 state 字段都没有，两族从不共用条目。
+    // 那两支的存在让人以为一条 A 事务会流经 B/C，而 `/* a master request in
+    // channel C is the last state */` 这句注释描述的是一条不存在的路径 ——
+    // 撒谎的注释比缺注释贵（本文件头注）。同一处遗留的另一半是 opb / opc 两个
+    // 字段，已随它们一起删。
+    //
+    // 保留 default 之外的显式 case + assert：ReqState 是 B/C/D/E 共用的枚举，
+    // 静默无视一个不该出现的态会把状态机卡死在那里（run_until_idle 超预算，
+    // 现象离原因很远），这正是本仓库宁可响亮崩掉的那类。
     void next_state() {
       switch (state) {
       case ReqState::InChanA:
         state = ReqState::InChanD;
-        break;
-      case ReqState::InChanB:
-        state = ReqState::InChanC;
-        break;
-      case ReqState::InChanC:
-        /* a master request in channel C is the last state */
-        state = ReqState::InChanA;
         break;
       case ReqState::InChanD:
         if (opa == OpA::AcquireBlock || opa == OpA::AcquirePerm)
@@ -136,6 +148,11 @@ class TlMaster {
         break;
       case ReqState::InChanE:
         state = ReqState::InChanA;
+        break;
+      case ReqState::InChanB:
+      case ReqState::InChanC:
+        assert(false && "A-side transaction never enters B/C; Probe responses "
+                        "live in MasterInFlightProbe");
         break;
       }
     }
@@ -147,39 +164,49 @@ class TlMaster {
     // 静默读垃圾正是本仓库其他地方用 assert 拼命消灭的失败模式，没有理由在
     // 状态结构上开例外。
     bool valid = false;
-    uint64_t a_cycle = 0, b_cycle = 0, c_cycle = 0, d_cycle = 0, e_cycle = 0;
+    // 只留真正被读的两个周期字段。原来这里是一行 5 个同型 uint64
+    // （a/b/c/d/e_cycle），其中 b/c/e 三个全仓零读零写。
+    //
+    // 删掉的理由是本仓库自己立的规矩：「同型相邻字段的聚合初始化会静默出错，
+    // 新增字段一律追加到末尾」。为它 WatchdogLimits / Rsp / Txn::param 三处都
+    // 付过排版代价，没有理由在 DUT 内部留一行 5 个同型 uint64 其中 3 个是死的
+    // —— 下一个人给 set_b_fire_cycle() 找位置时，那 3 个空槽就是陷阱。
+    //
+    // 两者语义不同、不可混用（义务 6）：a_cycle 是 A 握手周期，d_cycle 是 D
+    // 握手的**线上**周期。retire_cycle 不在这里 —— 它等于"进入 done() 的那一
+    // 拍"，由 handle_d_cmd() 当场用 cycle_ 填，不需要存。
+    uint64_t a_cycle = 0, d_cycle = 0;
     uint32_t source = 0;
-    uint64_t addr = 0;
-    mask_t mask = 0;
-    uint8_t size = 0;
-    uint64_t data = 0;
     uint32_t tx_index = 0;
     // 与 ChanD::sink / ChanE::sink 同宽（uint32_t）。原来是 uint8_t —— e_sink
     // 的全部职责就是把 d_sink 原样回声（§6.4 / Table 40），一个只做回声的字段
     // 却比线上窄，i > 8 时会静默截断成另一个在途 Grant 的 sink。
     uint32_t e_sink = 0;
     DataPermCtxPtr pte;
+    // 这里原来还有 addr / mask / size / data 四个字段和 opb / opc / opd 三个
+    // opcode，七个全是"存进去再没人读"。opb / opc 尤其误导：A 事务不发 B/C
+    // 通道消息，master 侧的 Probe 响应走的是下面那个独立的
+    // MasterInFlightProbe，两族在这个类里从来不共用条目。
     OpA opa = OpA::Get;
-    OpB opb = OpB::ProbeBlock;
-    OpC opc = OpC::ProbeAck;
-    OpD opd = OpD::AccessAck;
     ReqState state = ReqState::InChanA;
   };
 
+  // 在途 Probe 响应。与 MasterInFlightReq 完全独立：B/C 是一对，A/D/E 是另一
+  // 对，两者没有共用的条目（b_chan_tick 头注）。
+  //
+  // 同样删掉了参数化构造函数：它的 mask 参数存了没人读，而
+  // (addr, source) 相邻整数同样写反无诊断。b_chan_tick() 现在先赋一个
+  // `MasterInFlightProbe()` 复位、再逐字段填 —— **复位那一步不能省**，这个成员
+  // 是复用的，漏掉会让上一条 Probe 的 opc / data 留给下一条（形状同 slave 侧
+  // probe_masters 那个 bug）。
   struct MasterInFlightProbe {
-
-    MasterInFlightProbe() {}
-    MasterInFlightProbe(uint64_t addr, uint32_t source, mask_t mask,
-                        uint8_t size, DataPermCtxPtr pte)
-        : valid(true), source(source), addr(addr), mask(mask), size(size),
-          pte(pte) {}
     void invalidate() { valid = false; }
     bool is_valid() const { return valid; }
     bool valid = false; // 同上：未初始化的 valid 被 is_valid() 直接读
-    uint64_t a_cycle = 0, b_cycle = 0, c_cycle = 0, d_cycle = 0, e_cycle = 0;
+    // 这里原来也复制了一行 a/b/c/d/e_cycle —— 五个全是死的。一个"收到 Probe
+    // 要回 ProbeAck"的结构不需要 a_cycle，更不需要 e_cycle。
     uint32_t source = 0;
     uint64_t addr = 0;
-    mask_t mask = 0;
     Perm ask_perm = Perm::N;
     uint8_t size = 0;
     uint64_t data = 0;
@@ -270,10 +297,10 @@ private:
   // C 上这一拍 present 的是 Release 还是 ProbeAck。两族共用一个 OutPort，而
   // has_fired() 只说「握手了」，不说握手的是谁。
   bool c_presented_release_ = false;
-  std::unordered_map<uint64_t, DataPermCtxPtr> pt;
+  std::unordered_map<uint64_t, DataPermCtxPtr> pt_;
   std::vector<Rsp> done_;
   std::queue<Txn> pending_req_;
-  uint32_t tx_index;
+  uint32_t next_tx_index_;
 
   Level A_op_to_level(OpA op) {
     switch (op) {
@@ -293,14 +320,14 @@ private:
     }
   }
 
-  // a_mask 一律走 types.h 的 active_mask()：它带 4 条前提 assert（w 是 2 的幂、
-  // w <= mask_t 位宽、size <= max_size、address 按 size 对齐）。这里曾有一份
-  // 名为 make_bit_mask 的第二实现，零 assert 且 size 参数的单位是字节而非
-  // log2 —— 两个单位约定共存正是本仓库最想消灭的静默假绿来源。
-  source_ctr sc;
+  // a_source 空闲池，值域 [0, 2^o)（§6.4）。名字原来是 `sc`（"source counter"
+  // 的缩写），而它正上方那段注释讲的是 **a_mask 与 active_mask()**，跟这个成员
+  // 毫无关系——那段话是历史遗留，现在挪去了它该在的地方（a_chan_tick() 里算
+  // mask 的那一行）。
+  IdPool source_pool_;
 
   // ---- 容量替换（义务 10 的 cap_lines_ 那一半）----
-  // 只有权限 != N 的 entry 才占容量：一条 Get / Put 也会在 pt 里留下 entry，但
+  // 只有权限 != N 的 entry 才占容量：一条 Get / Put 也会在 pt_ 里留下 entry，但
   // 它没有任何权限可交回，不该触发驱逐。
   bool holds_line(uint64_t line) const;
   uint32_t held_lines() const;
@@ -312,25 +339,23 @@ private:
   bool start_eviction(uint64_t keep_line);
   void handle_release_ack();
 
-  MasterInFlightReq *find_req(uint32_t source);
+  // 按 d_source 找在途条目，找不到返回 nullptr（对侧违规，报违规归 monitor）。
+  //
+  // 返回裸指针指向 fly_reqs_ 的元素，**只在本 tick 内、且在任何 pop_front()
+  // 之前有效**。std::deque 端部 erase 只失效被删元素的引用，所以今天唯一的
+  // 调用点（d_chan_tick 先用完、再统一清理已失效条目）是安全的；换个顺序就
+  // 不是了。名字从 find_req 改成 find_req_by_source：原名说不出按什么找，而
+  // "按 source 找"正是它唯一的语义（§6.4 的 d_source 回声）。
+  MasterInFlightReq *find_req_by_source(uint32_t source);
   bool has_coherent_req() const;
-  Rsp handle_d_cmd(MasterInFlightReq &req, const ChanD &pkt);
+  // void 而非 Rsp：它自己就把 rsp 追加进 done_ 了，唯一的调用点丢掉返回值。
+  // 一个既有副作用又返回结果的函数，会让人以为"返回值才是产物、要接住"。
+  void handle_d_cmd(MasterInFlightReq &req, const ChanD &pkt);
   void a_chan_tick();
   void b_chan_tick();
   void c_chan_tick();
   void d_chan_tick();
   void e_chan_tick();
-
-  // TODO(impl): 以下状态需要实现者补齐——
-  //   * 待发队列：std::deque<std::pair<size_t /*txn_index*/, Txn>>
-  //   * 在途表：source -> {txn_index, opcode, size, a_cycle}
-  //   * source 空闲池：含"响应周期不可复用、下周期归还"的延迟归还机制
-  //   * D 输入缓冲：深度 d_buf_depth_ 的队列
-  //   * 下一个 txn_index 计数器
-  //   * TL-C：per-line 权限表 {perm, dirty, data}（容量 cap_lines_）、
-  //     Probe 响应 FSM（义务 12 的两个交错规则）、GrantAck 待发队列
-  //     （含 sink 回声）、自愿 Release 状态（发出未 Ack 标记，义务 14）、
-  //     B 接收缓冲（B 是寄存侧输入，同 D 的 skid 论证）
 };
 
 } // namespace tl
