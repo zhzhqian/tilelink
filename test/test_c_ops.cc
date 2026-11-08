@@ -48,7 +48,7 @@ class COpsTest : public MultiCTb {
     t.size    = 3;
     return t;
   }
-  static Txn mk_put_full(uint64_t addr, data_t data) {
+  static Txn mk_put_full(uint64_t addr, uint64_t data) {
     Txn t;
     t.opcode  = OpA::PutFullData;
     t.address = addr;
@@ -56,7 +56,7 @@ class COpsTest : public MultiCTb {
     t.data    = data;
     return t;
   }
-  static Txn mk_atomic_add(uint64_t addr, data_t operand) {
+  static Txn mk_atomic_add(uint64_t addr, uint64_t operand) {
     Txn t;
     t.opcode  = OpA::ArithmeticData;
     t.param   = static_cast<uint8_t>(AriOp::ADD);

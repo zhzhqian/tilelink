@@ -151,9 +151,24 @@ gtest_discover_tests(tl_tests
   DISCOVERY_MODE    PRE_TEST
   DISCOVERY_TIMEOUT 60)
 
+# 两级 cache 子项目（2026-08-22 起）。必须在 gtest_discover_tests 可用之后
+# （它 include(GoogleTest)）、且在 tl / tltb 两个 target 定义之后 —— 子项目链接它们。
+add_subdirectory(cache)
+
 # ctest 只读已生成的测试清单：新增 test/*.cc 后若不先 build，会在旧清单上报绿
 # 并返回 0。check 目标把"构建"和"跑测试"绑在一起，避免这个假绿。
+#
+# DEPENDS 里必须列出**全部**测试二进制。少列一个的后果不是链接错误而是假绿：
+# ctest 会拿上一次构建出来的旧二进制跑（或者干脆跳过那些用例）。
+# cache_tb_tests / cache_l2_tests / cache_tests 是条件生成的
+# （见 cache/CMakeLists.txt），所以用 if(TARGET) 收集。
+set(TL_CHECK_DEPS tl_tests)
+foreach(t cache_tb_tests cache_l2_tests cache_tests)
+  if(TARGET ${t})
+    list(APPEND TL_CHECK_DEPS ${t})
+  endif()
+endforeach()
 add_custom_target(check
   COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-  DEPENDS tl_tests
+  DEPENDS ${TL_CHECK_DEPS}
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

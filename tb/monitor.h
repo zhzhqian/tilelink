@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "op_info.h"
+#include "beat_fmt.h"
 #include "rules.h"
 #include "tl/port.h"
 #include "tl/types.h"
@@ -159,7 +160,12 @@ class TlMonitor {
   bool     have_last_cycle_  = false;
   uint64_t last_cycle_       = 0;
 
-  struct Beat {
+  // 一个**周期**的快照，不是一次 transfer —— 空闲拍也照记（valid/ready 全 0 的
+  // 行正是「第几拍开始不对」的依据）。原名叫 Beat，两处不对：spec 里 beat 专指
+  // 通道上的一次传输，而 R0 之后 `tl::Beat` 是 beat 的**数据载荷**类型；一个
+  // 嵌套的 Beat 会在 TlMonitor 作用域内把 tl::Beat 遮住，于是本文件里想写
+  // 载荷类型名时拿到的是波形采样。遮蔽不产生任何诊断。
+  struct WaveSample {
     uint64_t cycle;
     bool     a_valid, a_ready, d_valid, d_ready;
     ChanA    a;
@@ -172,7 +178,7 @@ class TlMonitor {
     ChanC c{};
     ChanE e{};
   };
-  std::vector<Beat> wave_;   // 全量，不设上限（内存边界见设计文档 §11）
+  std::vector<WaveSample> wave_;   // 全量，不设上限（内存边界见设计文档 §11）
 };
 
 }  // namespace tl

@@ -50,7 +50,7 @@ class TlScoreboard {
   // 参考内存。之后 Get/atomic 的 apply 自然取到折算后的最新值——manager 必须先
   // Probe 再服务（§9.4），时序上写回恒早于后续访问的 apply。与两族 check 路径
   // 正交（不锁 path_：它只写内存，不登记事务）。
-  void apply_writeback(uint64_t addr, data_t data);
+  void apply_writeback(uint64_t addr, const Beat& data);
 
   const std::vector<std::string>& mismatches() const { return mism_; }
 
@@ -60,15 +60,15 @@ class TlScoreboard {
 
  private:
   bool in_range(uint64_t addr, uint64_t nbytes) const;
-  std::string format_diff(const Txn& t, data_t exp, data_t act,
+  std::string format_diff(const Txn& t, const Beat& exp, const Beat& act,
                           mask_t am) const;
 
   // 按参考内存求值并应用写副作用（两族共用同一份语义）。返回 active lane 就位
   // 的期望响应数据：Get = 读值，atomic = 旧值；Put 的返回值无意义。
-  data_t eval_and_apply(const Txn& t);
+  Beat eval_and_apply(const Txn& t);
 
   // active lane 比对，失配记 format_diff。
-  void compare_data(const Txn& t, data_t exp, data_t act);
+  void compare_data(const Txn& t, const Beat& exp, const Beat& act);
 
   static uint64_t mm_key(uint32_t master_id, size_t txn_index) {
     return (static_cast<uint64_t>(master_id) << 32) |
@@ -85,7 +85,7 @@ class TlScoreboard {
   // ---- 多 master 路径状态 ----
   struct Applied {
     Txn    t;
-    data_t exp_data = 0;         // apply 时刻冻结的期望数据（Get/atomic）
+    Beat   exp_data;           // apply 时刻冻结的期望数据（Get/atomic）
     bool   expect_denied = false;
     bool   data_meaningful = false;
   };

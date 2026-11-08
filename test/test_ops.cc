@@ -11,18 +11,22 @@ using namespace tl;
 namespace {
 
 // 按 §4.5 的 little-endian naturally aligned 把 8 个字节拼成一个 beat：
-// byte lane 0 是最低地址，也是 data_t 的 LSB。
-data_t le64(const uint8_t (&b)[8]) {
-  data_t v = 0;
-  for (int i = 0; i < 8; ++i) v |= static_cast<data_t>(b[i]) << (8 * i);
+// byte lane 0 是最低地址，也是 uint64_t 的 LSB。
+uint64_t le64(const uint8_t (&b)[8]) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(b[i]) << (8 * i);
   return v;
 }
 
 // 只保留 active lane 的位，其余置零（inactive lane 是 don't-care）。
-data_t mask_lanes(data_t v, uint32_t am) {
-  data_t out = 0;
+// 参数收 Beat 而不是 uint64_t（R0 加宽）：调用点两种实参都有 —— 线上的
+// rsp.data（Beat）与测试自己算出来的期望值（整数，走 Beat 的隐式构造）。
+// 返回值仍是 uint64_t，所以只看低 8 条 lane：这些用例全部跑在 w = 8 上，
+// 而"把 64 字节塞进一个 u64"本来就不成立。
+uint64_t mask_lanes(const Beat& v, mask_t am) {
+  uint64_t out = 0;
   for (uint32_t i = 0; i < 8; ++i) {
-    if (am & (1u << i)) out |= v & (static_cast<data_t>(0xFF) << (8 * i));
+    if (test_bit(am, i)) out |= static_cast<uint64_t>(v[i]) << (8 * i);
   }
   return out;
 }
@@ -331,15 +335,15 @@ TEST_P(SizeSweepTest, PutFullThenGetRoundTripsAtEveryAlignedOffset) {
   // 每个 (size, offset) 组合独占一个 8 字节 word，避免相互干扰。
   // word*w 是 w 的倍数、off 是 bytes 的倍数，故 addr 天然按 bytes 对齐。
   std::vector<uint64_t> addrs;
-  std::vector<data_t>   datas;
+  std::vector<uint64_t>   datas;
   uint64_t word = 0;
   for (uint64_t off = 0; off < p_.w; off += bytes, ++word) {
     const uint64_t addr = 0x1000 + word * p_.w + off;
     ASSERT_EQ(addr & (bytes - 1), 0u) << "addr=0x" << std::hex << addr;
 
-    data_t d = 0;
+    uint64_t d = 0;
     for (uint32_t i = 0; i < p_.w; ++i) {
-      d |= static_cast<data_t>(0x10 * (word + 1) + i) << (8 * i);
+      d |= static_cast<uint64_t>(0x10 * (word + 1) + i) << (8 * i);
     }
     addrs.push_back(addr);
     datas.push_back(d);
@@ -427,8 +431,8 @@ TEST_F(OpsTest, PutPartialMaskExhaustive) {
   ASSERT_LE(kN * 8, kBytes) << "地址空间不足以给每个 mask 分配独立 word";
 
   const uint8_t  init[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
-  const data_t   wdata   = 0xF0E0D0C0B0A09080ull;
-  const data_t   initv   = le64(init);
+  const uint64_t   wdata   = 0xF0E0D0C0B0A09080ull;
+  const uint64_t   initv   = le64(init);
 
   for (uint32_t m = 0; m < kN; ++m) poke(0x1000 + m * 8, init, 8);
 
@@ -458,10 +462,10 @@ TEST_F(OpsTest, PutPartialMaskExhaustive) {
     EXPECT_EQ(master_->done()[m].opcode, OpD::AccessAck);
 
     // 只有 mask 置位的 lane 被改写，其余保持初值
-    data_t want = 0;
+    uint64_t want = 0;
     for (uint32_t i = 0; i < 8; ++i) {
-      const data_t src = (m & (1u << i)) ? wdata : initv;
-      want |= src & (static_cast<data_t>(0xFF) << (8 * i));
+      const uint64_t src = (m & (1u << i)) ? wdata : initv;
+      want |= src & (static_cast<uint64_t>(0xFF) << (8 * i));
     }
     EXPECT_EQ(master_->done()[kN + m].data, want);
   }
@@ -524,8 +528,8 @@ TEST_F(OpsTest, SourceReuseAfterCompletion) {
   for (uint32_t i = 0; i < n; ++i) {
     uint8_t got[8] = {};
     slave_->peek(0x1000 + i * 8, got, 8);
-    data_t v = 0;
-    for (int b = 0; b < 8; ++b) v |= static_cast<data_t>(got[b]) << (8 * b);
+    uint64_t v = 0;
+    for (int b = 0; b < 8; ++b) v |= static_cast<uint64_t>(got[b]) << (8 * b);
     EXPECT_EQ(v, 0xA000000000000000ull + i) << "第 " << i << " 个事务的数据不对";
   }
 

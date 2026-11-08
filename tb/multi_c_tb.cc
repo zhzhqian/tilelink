@@ -265,7 +265,7 @@ void MultiCTb::poke(uint64_t addr, const uint8_t* src, size_t n) {
   sb_->poke(addr, src, n);
 }
 
-void MultiCTb::poke_line(uint64_t line_addr, data_t data) {
+void MultiCTb::poke_line(uint64_t line_addr, Beat data) {
   coh_->poke(line_addr, data);
   poke(line_addr, reinterpret_cast<const uint8_t*>(&data), 8);
 }

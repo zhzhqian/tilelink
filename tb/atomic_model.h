@@ -27,7 +27,12 @@ namespace tl {
 //
 // op 必须是 ArithmeticData 或 LogicalData，param 必须在该 opcode 的合法范围内，
 // 否则 assert 崩掉。
-data_t atomic_apply(OpA op, uint8_t param, uint8_t size,
-                    data_t old_val, data_t operand);
+//
+// 参数类型是 uint64_t 而不是线上的 Beat（R0 加宽之后两者不再是同一个类型）：
+// 这是一个 ALU，它的定义域是整数。让它收 Beat 会顺带把「lane 搬运」的责任吸进
+// 来，而上面那条契约刚刚把这件事划给了调用方 —— 一个函数不该同时是 ALU 和
+// 搬运器。size 的上界（3）也因此变成本函数自身的性质，见 .cc 里的 assert。
+uint64_t atomic_apply(OpA op, uint8_t param, uint8_t size,
+                    uint64_t old_val, uint64_t operand);
 
 }  // namespace tl

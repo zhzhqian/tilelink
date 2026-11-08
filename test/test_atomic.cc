@@ -16,16 +16,20 @@ namespace {
 // 只保留 active lane 的位，其余置零（inactive lane 是 don't-care）。
 // 与 test_ops.cc 里的同名函数刻意重复：两个文件各自持有自己的判据，
 // 一处写错不会连坐另一处。
-data_t mask_lanes(data_t v, uint32_t am) {
-  data_t out = 0;
+// 参数收 Beat 而不是 uint64_t（R0 加宽）：调用点两种实参都有 —— 线上的
+// rsp.data（Beat）与测试自己算出来的期望值（整数，走 Beat 的隐式构造）。
+// 返回值仍是 uint64_t，所以只看低 8 条 lane：这些用例全部跑在 w = 8 上，
+// 而"把 64 字节塞进一个 u64"本来就不成立。
+uint64_t mask_lanes(const Beat& v, mask_t am) {
+  uint64_t out = 0;
   for (uint32_t i = 0; i < 8; ++i) {
-    if (am & (1u << i)) out |= v & (static_cast<data_t>(0xFF) << (8 * i));
+    if (test_bit(am, i)) out |= static_cast<uint64_t>(v[i]) << (8 * i);
   }
   return out;
 }
 
 Txn atomic_txn(OpA op, uint8_t param, uint64_t addr, uint8_t size,
-               data_t operand) {
+               uint64_t operand) {
   Txn t;
   t.opcode  = op;
   t.param   = param;
@@ -119,22 +123,22 @@ TEST_F(AtomicTest, AllArithParams) {
         poke8(0x1000, init);   // 0x84 让高位为 1，MIN 与 MINU 会分歧
 
         const uint64_t addr = 0x1000 + off;
-        const data_t operand = 0x0F0F0F0F0F0F0F0Full;
+        const uint64_t operand = 0x0F0F0F0F0F0F0F0Full;
         push(atomic_txn(OpA::ArithmeticData, param, addr, size, operand));
         ASSERT_TRUE(run_until_idle(100));
         ASSERT_EQ(master_->done().size(), 1u);
 
         const uint32_t bits = 8u * (1u << size);
-        const data_t   wm   = (bits >= 64) ? ~0ull : ((1ull << bits) - 1ull);
-        data_t old_aligned = 0;
+        const uint64_t   wm   = (bits >= 64) ? ~0ull : ((1ull << bits) - 1ull);
+        uint64_t old_aligned = 0;
         for (uint32_t i = 0; i < (1u << size); ++i) {
-          old_aligned |= static_cast<data_t>(init[off + i]) << (8 * i);
+          old_aligned |= static_cast<uint64_t>(init[off + i]) << (8 * i);
         }
         const uint32_t am = active_mask(p_, addr, size);
         EXPECT_EQ(mask_lanes(master_->done()[0].data, am),
                   mask_lanes(old_aligned << (8 * off), am));
 
-        const data_t nv = atomic_apply(OpA::ArithmeticData, param, size,
+        const uint64_t nv = atomic_apply(OpA::ArithmeticData, param, size,
                                        old_aligned, (operand >> (8 * off)) & wm);
         uint8_t want[8];
         std::memcpy(want, init, 8);
@@ -161,22 +165,22 @@ TEST_F(AtomicTest, AllLogicalParams) {
         poke8(0x1000, init);
 
         const uint64_t addr = 0x1000 + off;
-        const data_t operand = 0xF0F0F0F0F0F0F0F0ull;
+        const uint64_t operand = 0xF0F0F0F0F0F0F0F0ull;
         push(atomic_txn(OpA::LogicalData, param, addr, size, operand));
         ASSERT_TRUE(run_until_idle(100));
         ASSERT_EQ(master_->done().size(), 1u);
 
         const uint32_t bits = 8u * (1u << size);
-        const data_t   wm   = (bits >= 64) ? ~0ull : ((1ull << bits) - 1ull);
-        data_t old_aligned = 0;
+        const uint64_t   wm   = (bits >= 64) ? ~0ull : ((1ull << bits) - 1ull);
+        uint64_t old_aligned = 0;
         for (uint32_t i = 0; i < (1u << size); ++i) {
-          old_aligned |= static_cast<data_t>(init[off + i]) << (8 * i);
+          old_aligned |= static_cast<uint64_t>(init[off + i]) << (8 * i);
         }
         const uint32_t am = active_mask(p_, addr, size);
         EXPECT_EQ(mask_lanes(master_->done()[0].data, am),
                   mask_lanes(old_aligned << (8 * off), am));
 
-        const data_t nv = atomic_apply(OpA::LogicalData, param, size,
+        const uint64_t nv = atomic_apply(OpA::LogicalData, param, size,
                                        old_aligned, (operand >> (8 * off)) & wm);
         uint8_t want[8];
         std::memcpy(want, init, 8);
@@ -431,9 +435,9 @@ TEST_F(AtomicTest, SwapChainSameAddress) {
   const uint8_t zero[8] = {};
   poke8(0x1000, zero);
 
-  const data_t vals[4] = {0x11111111ull, 0x22222222ull,
+  const uint64_t vals[4] = {0x11111111ull, 0x22222222ull,
                           0x33333333ull, 0x44444444ull};
-  for (data_t v : vals) {
+  for (uint64_t v : vals) {
     push(atomic_txn(OpA::LogicalData, static_cast<uint8_t>(LogOp::SWAP),
                     0x1000, 2, v));
   }

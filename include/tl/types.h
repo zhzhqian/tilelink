@@ -57,9 +57,10 @@ enum class OpC : uint8_t {
 
 // 权限等级。**枚举子的序是 load-bearing 的**：N < B < T，多处直接拿 < / >
 // 比较权限强弱，而不是逐个枚举子判等 ——
-//   master.cc  start_release()  assert(target < pte->p)     "Release 必须真的收缩"
-//   master.cc  a_chan_tick()    if (cur > need)             "手里比 Grow 声明的多"
-//   master.cc  c_chan_tick()    want_perm < cur_perm        "这条 Probe 是否收缩"
+//   master.cc  start_release()  assert(target < pte->p)     "Release
+//   必须真的收缩" master.cc  a_chan_tick()    if (cur > need) "手里比 Grow
+//   声明的多" master.cc  c_chan_tick()    want_perm < cur_perm        "这条
+//   Probe 是否收缩"
 // 相邻的 Level 为同样的理由写了 6 行注释 + static_assert + 运行时镜像测试
 // （tb/op_info.h、test_types.cc），这个枚举以前什么都没有。重排枚举子不会产生
 // 任何编译期诊断，而后果是"权限比较全部反向"这种最难查的错。
@@ -101,17 +102,116 @@ enum class LogOp : uint8_t { XOR = 0, OR = 1, AND = 2, SWAP = 3 };
 enum class HintOp : uint8_t { PrefetchRead = 0, PrefetchWrite = 1 };
 
 // TL-UL 严格单 beat（§7："every message fits within a single beat; there are
-// no bursts"），故 data 恰好一拍。先按 w <= 8 定（YAGNI）。
+// no bursts"），故 data 恰好一拍。
 //
-// 上限是 w = 8 而非 32：mask_t 是 uint8_t，w = 16 时 active_mask 的结果就会从
-// 0xFFFF 被截断成 0xFF。要支持更宽的总线（如整条 cache line），必须同时把
-// data 换成 std::array<uint8_t, W>、mask 换成
-// std::bitset<W>，只改中间量宽度不够。
-using mask_t = uint8_t;
-using data_t = uint64_t; // little-endian naturally aligned（§4.5）
+// 上限从 w = 8 提到 **w = 64**（cache 工程 R0，决定 D1）：那边的 line = 64B 而
+// 本项目不做 burst，于是「一条 line 一拍」要求 beat 宽到 64 字节。
+//
+// mask 走 uint64_t 而不是 std::bitset<64>：bitset 不是平凡可复制类型，而 mask
+// 要跟着 ChanA/ChanB 逐字段拷贝、还要和 set_bit/clr_bit/test_bit 三个模板配合
+// （它们按 make_unsigned 运算）。64 条 lane 恰好装进一个 uint64_t，用 bitset
+// 只会换来一堆 .to_ullong()。
+//
+// data 走下面的 Beat 而不是 std::array<uint8_t, 64>：array 没法从一个整数字面量
+// 隐式构造，而全仓有 ~200 处 `data = 0x1122...` 形状的赋值 —— 见 Beat 头注对
+// 「隐式入、显式出」的取舍说明。
+using mask_t = uint64_t;
+
+// 一拍的数据载荷（§4.5：little-endian、naturally aligned）。
+//
+// **容量恒 64 字节，实际有效宽度是运行时的 LinkParams::w。** 高于 w 的字节一律
+// 保持 0：Beat 的每条写入路径（默认构造、整数构造、beat_set_u64）都负责清零，
+// 于是 operator== 可以无条件比全部 64 字节 —— w = 8 的链路上高 56 字节两侧恒
+// 为 0，比较结果与「只比低 8 字节」逐位一致。少了这条不变式，operator== 就得
+// 带一个 w 参数，而 xbar_checker 的逐字段透传比对（x.data == y.data）手上没有
+// LinkParams。
+//
+// ---- 为什么「隐式入、显式出」----
+// 入（uint64_t -> Beat）是**隐式**的，出（Beat -> uint64_t）没有转换运算符、
+// 只有具名的 beat_get_u64 / u64_of_beat。这个不对称是刻意的，两个方向的风险
+// 不对称：
+//   * 隐式入让 `t.data = 0x1122334455667788ull` 这类赋值原样编译。R0 的判据是
+//     既有 545 条**全绿**，而「迁移无损」这件事只有在 test/ 的 diff 接近空的
+//     时候才证得动 —— 把 155 处字面量逐个包成 beat_of_u64(...) 反而会让判据
+//     失去说服力：谁能保证包的时候没顺手改错一个值？
+//   * 隐式出会让 `data >> 8`、`data & mask`、`data ^ K` 这类整数运算**静默**
+//     编译通过，而它们在 w = 64 上只碰得到低 8 字节。恰恰是这些站点需要人去
+//     重新想一遍，所以让它们编译失败。
+// 代价说清楚：在 w > 8 的链路上 `data = u64` 的含义是「只驱动低 8 字节，其余
+// 为 0」。要造整条 line 请用 beat_fill / beat_set_u64，别指望一个整数能表达
+// 64 字节。
+struct Beat {
+  static constexpr uint32_t kBytes = 64; // 容量上限 = w 的上限
+  uint8_t b[kBytes] = {};
+
+  Beat() = default;
+  // 隐式，见头注。填低 8 字节，高位清零。
+  Beat(uint64_t v) { // NOLINT(google-explicit-constructor)
+    for (uint32_t i = 0; i < 8; ++i)
+      b[i] = static_cast<uint8_t>(v >> (8u * i));
+  }
+
+  // 越界一律 assert 而非静默钳位（本仓库的验证取向）：lane 号越界意味着调用方
+  // 把 w 与 kBytes 搞混了，静默返回 b[0] 会让一次配置错误伪装成数据错误。
+  uint8_t &operator[](uint32_t i) {
+    assert(i < kBytes && "byte lane index exceeds Beat capacity");
+    return b[i];
+  }
+  const uint8_t &operator[](uint32_t i) const {
+    assert(i < kBytes && "byte lane index exceeds Beat capacity");
+    return b[i];
+  }
+};
+
+// 非成员：两侧都要能走隐式转换。写成成员 operator== 时 `EXPECT_EQ(0x11ull,
+// rsp.data)` 这种反序比较会找不到重载（gtest 展开成 lhs == rhs），而 155 处
+// 既有断言里两种参数序都有。
+inline bool operator==(const Beat &x, const Beat &y) {
+  for (uint32_t i = 0; i < Beat::kBytes; ++i)
+    if (x.b[i] != y.b[i])
+      return false;
+  return true;
+}
+inline bool operator!=(const Beat &x, const Beat &y) { return !(x == y); }
+
+// [byte_off, byte_off + nbytes) 收进一个右对齐的 u64。
+//
+// nbytes <= 8 是硬前提，assert 守着：atomic 的 ALU（tb/atomic_model.h 与
+// TlSlave::atomic_apply）都在 uint64_t 上算，一条 size > 3 的 atomic 落到这里
+// 只能算出截断结果。w = 64 的链路上那种消息是**协议合法**的，所以真要支持就得
+// 先给 slave 加一条 deny 规则（对称于 kMinAtomicSize）并同步 scoreboard 的
+// narrow_atomic 例外 —— 在那之前，宁可响亮崩掉，不要静默算错半条操作数。
+inline uint64_t beat_get_u64(const Beat &x, uint32_t byte_off,
+                             uint32_t nbytes) {
+  assert(nbytes <= 8 && "u64 view of a Beat is at most 8 bytes wide");
+  assert(byte_off + nbytes <= Beat::kBytes && "u64 view exceeds Beat capacity");
+  uint64_t r = 0;
+  for (uint32_t i = 0; i < nbytes; ++i)
+    r |= static_cast<uint64_t>(x.b[byte_off + i]) << (8u * i);
+  return r;
+}
+
+inline void beat_set_u64(Beat &x, uint32_t byte_off, uint32_t nbytes,
+                         uint64_t v) {
+  assert(nbytes <= 8 && "u64 view of a Beat is at most 8 bytes wide");
+  assert(byte_off + nbytes <= Beat::kBytes && "u64 view exceeds Beat capacity");
+  for (uint32_t i = 0; i < nbytes; ++i)
+    x.b[byte_off + i] = static_cast<uint8_t>(v >> (8u * i));
+}
+
+// 低 8 字节视图。名字与 Beat(uint64_t) 构成一对，是「显式出」的那一半。
+inline uint64_t u64_of_beat(const Beat &x) { return beat_get_u64(x, 0, 8); }
+// beat_fill(p, v) 在 LinkParams 之后定义 —— 它必须知道 w 才能维持「高于 w 的
+// 字节恒 0」那条不变式（填满 64 字节的版本会让 w = 8 链路上的 operator== 与
+// DUT 产出的 beat 永远不等）。
+static inline bool denied_corrupt(OpD opcode) {
+  return opcode == OpD::AccessAckData || opcode == OpD::GrantData;
+}
 
 struct LinkParams {
-  uint32_t w = 8;          // 数据总线字节宽，须为 2 的幂
+  // 数据总线字节宽，须为 2 的幂，且 <= Beat::kBytes（= 64）。默认仍是 8：
+  // R0 的判据是既有 545 条全绿，它们全部跑在 w = 8 上，语义不得因加宽而变。
+  uint32_t w = 8;
   uint32_t o = 4;          // source 位宽 -> 16 个 ID
   Level level = Level::UL; // 追加到末尾；默认 UL 使现有用例语义不变
 
@@ -129,6 +229,34 @@ struct LinkParams {
   // TL-UL/UH 链路上 sink 是 don't-care（Table 19/20），默认值不影响既有用例。
   uint32_t i = 4;
 };
+
+// 整拍的 lane 掩码，即 (1 << w) - 1。
+//
+// 存在的理由是它的两个前身都在 w = 64 上静默算错：
+//   * 手写 `0xff` —— slave.cc 里有 6 处拿它当「整条 beat」用（Get 的回填、
+//     Put 之后刷 pte->data、atomic 的读改写）。w = 64 时它只盖住低 8 条 lane，
+//     于是一条 64B 的 line 只有 1/8 被写进内存，而剩下 56 字节是**旧值** ——
+//     scoreboard 只比 active lane，这种错法在窄访问的用例上完全不显形。
+//   * `static_cast<mask_t>((1u << p_.w) - 1u)` —— 出现 5 处。`1u << 64` 是 UB
+//     （mask_t 加宽之后连截断都不再发生，编译器可以算出任何值）。
+inline mask_t full_mask(const LinkParams &p) {
+  assert(p.w != 0 && (p.w & (p.w - 1)) == 0 &&
+         "bus width must be a power of two");
+  assert(p.w <= Beat::kBytes && "bus width exceeds Beat capacity");
+  // w == 64 时 `1 << 64` 是 UB，必须单独走一支（写法同 IdPool::mask_of）。
+  return p.w == Beat::kBytes ? ~mask_t{0}
+                             : static_cast<mask_t>((mask_t{1} << p.w) - 1);
+}
+
+// 整拍填同一个字节，只填 [0, w)，高于 w 的字节留 0（Beat 头注的不变式）。
+// 构造 w = 64 的 line 用它，别拿一个整数去表达 64 字节。
+inline Beat beat_fill(const LinkParams &p, uint8_t v) {
+  assert(p.w <= Beat::kBytes && "bus width exceeds Beat capacity");
+  Beat r;
+  for (uint32_t i = 0; i < p.w; ++i)
+    r.b[i] = v;
+  return r;
+}
 
 inline OpB probe_op(Perm cur, Grow req) {
   /* cur can not be Perm::T */
@@ -230,12 +358,13 @@ struct Txn {
   uint8_t size = 0; // log2(bytes)，须 <= LinkParams::max_size()
   mask_t mask = 0;  // 仅 PutPartialData 有意义；Get / PutFullData 时
                    // 被忽略——master 自行按 size + address 计算（§4.5）
-  data_t data = 0; // Get 时忽略
+  Beat data = 0; // Get 时忽略
   bool corrupt = false;
   // 这里原来有 a_cycle / d_cycle / retire_cycle 三个字段（挂着一句
-  // `TODO: move to another struct?`），零读零写 —— 它们是 Rsp 那三个的影子拷贝。
-  // 删掉而不是"搬到别的 struct"：Txn 是**请求**描述符，请求方在 push() 的时刻
-  // 不可能知道 d_cycle 和 retire_cycle，那两个字段在这里没有可填的值。
+  // `TODO: move to another struct?`），零读零写 —— 它们是 Rsp
+  // 那三个的影子拷贝。 删掉而不是"搬到别的 struct"：Txn
+  // 是**请求**描述符，请求方在 push() 的时刻 不可能知道 d_cycle 和
+  // retire_cycle，那两个字段在这里没有可填的值。
   //
   // 留着的代价不是浪费 24 字节，而是正下方 Rsp 的那段警告（"三个字段类型相同
   // 且相邻，请逐字段按名赋值"）在 Txn 上完全没有对应的守卫：一份同型相邻的
@@ -260,7 +389,7 @@ struct Rsp {
   uint32_t source = 0;
   OpD opcode = OpD::AccessAck;
   uint8_t size = 0;
-  data_t data = 0;
+  Beat data = 0;
   bool denied = false;
   bool corrupt = false;
   uint64_t a_cycle = 0; // A 握手成立的周期
@@ -276,7 +405,7 @@ struct ChanA {
   uint32_t source = 0;
   uint64_t address = 0; // 必须按 size 对齐
   mask_t mask = 0;
-  data_t data = 0;      // Get 时 don't-care（Table 16）
+  Beat data = 0;        // Get 时 don't-care（Table 16）
   bool corrupt = false; // Get 时恒 0（Table 16）
   Txn to_txn() {
     Txn pkt;
@@ -309,7 +438,7 @@ struct ChanD {
   uint32_t source = 0;
   uint32_t sink = 0; // TL-UL don't-care（Table 19/20）
   bool denied = false;
-  data_t data = 0;      // AccessAck 时 don't-care
+  Beat data = 0;        // AccessAck 时 don't-care
   bool corrupt = false; // AccessAck 时恒 0，即使 denied（Table 19）
   void from_rsp(Rsp &rsp) {
     opcode = rsp.opcode;
@@ -336,8 +465,17 @@ struct ChanD {
 // 括号位置是 load-bearing：`~sizeof(T) - 1` 与 `~(sizeof(T) - 1)` 都能编译，
 // 前者算出 0xFF..F6 这种垃圾掩码。这个函数的返回值会直接喂给 TlSlave::read()
 // 当地址用，掩码错一位就是 mem_ 越界（ASan 报 heap-use-after-free）。
-inline uint64_t address_align(uint64_t addr) {
-  return addr & ~(sizeof(ChanA::data) - 1);
+//
+// 参数从 `(addr)` 变成 `(p, addr)`（R0，决定 D2）。原来对齐粒度取的是
+// `sizeof(ChanA::data)` —— 那在 data 是 uint64_t 的年代恰好等于 8，也恰好等于
+// 默认的 p.w，于是两件事被同一个数字表达了。data 加宽到 64 字节容量之后
+// sizeof 变成 64，**每一处 line 对齐都会静默变成 64B 对齐**，而既有 545 条全部
+// 跑在 w = 8 上：那是一次不产生任何编译错误、只改变行为的加宽。粒度的唯一正确
+// 来源是链路的 w，所以让它出现在签名里。
+inline uint64_t address_align(const LinkParams &p, uint64_t addr) {
+  assert(p.w != 0 && (p.w & (p.w - 1)) == 0 &&
+         "bus width must be a power of two");
+  return addr & ~static_cast<uint64_t>(p.w - 1);
 }
 
 // ---- 位操作助手 ----
@@ -422,7 +560,7 @@ struct ChanC {
   uint32_t source =
       0; // ProbeAck echo b_source；Release 为本地新分配（§6.4 双命名空间）
   uint64_t address = 0;
-  data_t data = 0;      // 仅 ProbeAckData / ReleaseData 有意义
+  Beat data = 0;        // 仅 ProbeAckData / ReleaseData 有意义
   bool corrupt = false; // 无数据消息恒 0
   // C 通道没有 mask 域（Table 8）。
 };
@@ -434,10 +572,14 @@ struct ChanE {
 struct DataPermContext {
   bool valid = false;
   bool dirty = false;
-  uint64_t data = 0;
+  // 整条 line 的数据。类型跟着 ChanA/ChanD 一起从 uint64_t 变成 Beat：这个字段
+  // 与线上 payload 之间是直接互相赋值的关系（slave.cc 的 `pte->data` <-> d_sig
+  // .data、master.cc 的 Grant 落盘），中间留一层整数就会在 w = 64 上把一条
+  // 64B line 截成 8 字节。
+  Beat data;
   uint64_t addr = 0;
   Perm p = Perm::N;
-  DataPermContext(uint64_t addr, uint64_t data, Perm init_p)
+  DataPermContext(uint64_t addr, Beat data, Perm init_p)
       : valid(true), dirty(false), data(data), addr(addr), p(init_p) {}
   // TODO: not used now;
   uint64_t used_cycle = 0;
@@ -517,15 +659,77 @@ inline mask_t active_mask(const LinkParams &p, uint64_t address, uint8_t size) {
   // 那正是本函数选择 assert 而非静默钳位所要消灭的静默假绿，只是发生在 config
   // 维度而非 wire 维度。
   assert(p.w <= 8 * sizeof(mask_t) &&
-         "bus width exceeds mask_t; widen mask_t/data_t before raising w");
+         "bus width exceeds mask_t; widen mask_t before raising w");
+  assert(
+      p.w <= Beat::kBytes &&
+      "bus width exceeds Beat capacity; raise Beat::kBytes before raising w");
   assert(
       size <= p.max_size() &&
       "a_size exceeds bus width; validate a_size before calling active_mask");
   assert((address & ((1ull << size) - 1)) == 0 &&
          "address must be aligned to a_size (spec 4.5)");
-  const uint32_t bytes = 1u << size; // <= p.w <= 8，故 1u << bytes 安全
+  const uint32_t bytes = 1u << size; // <= p.w <= 64
   const uint32_t off = static_cast<uint32_t>(address & (p.w - 1));
-  return static_cast<mask_t>(((1u << bytes) - 1u) << off);
+  // `bytes == 64`（w = 64 上的整 line 访问）时 `1 << 64` 是 UB。这一支不是
+  // 假想情形：cache 工程的每一次 refill / writeback 都是 size = 6 的整 line
+  // 访问，也就是说**加宽之后最常用的那组参数恰好落在 UB 上**。写法同
+  // IdPool::mask_of 与 full_mask。
+  const mask_t lanes = (bytes >= Beat::kBytes)
+                           ? ~mask_t{0}
+                           : static_cast<mask_t>((mask_t{1} << bytes) - 1);
+  return static_cast<mask_t>(lanes << off);
+}
+
+static inline bool is_arith_op_valid(uint8_t op) {
+  switch (static_cast<AriOp>(op)) {
+  case AriOp::MIN:
+  case AriOp::MAX:
+  case AriOp::MINU:
+  case AriOp::MAXU:
+  case AriOp::ADD:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static inline bool is_logic_op_valid(uint8_t op) {
+  switch (static_cast<LogOp>(op)) {
+  case LogOp::XOR:
+  case LogOp::OR:
+  case LogOp::AND:
+  case LogOp::SWAP:
+    return true;
+  default:
+    return false;
+  }
+}
+// 高于此宽度的 atomic 一律 denied。
+//
+// R0 加宽（w 上限 8 -> 64）直接逼出来的：atomic 的 ALU 在 uint64_t 上算，而
+// 加宽之后 a_size 可以合法地取到 6（64B）。上界不存在的话，一条整 line 的
+// ArithmeticData 会走到 `1ull << (8 * 64)` 上——UB，编译器可以算出任何值，而
+// 内存里落下的是「看着合理」的垃圾。
+//
+// w <= 8 的链路上这条判据**不可达**（max_size() <= 3），所以既有 545 条的行为
+// 逐位不变；它的作用域是 w > 8 的新链路。与 kMinAtomicSize 完全同构：本 slave
+// 的能力边界，不是协议约束，故 monitor **绝不能**把 size = 6 的 atomic 判成
+// 违规，scoreboard 则必须镜像这条上界（否则参考模型期望成功、DUT 回 denied，
+// 是最坏方向的不一致）。
+static constexpr uint8_t kMaxAtomicSize = 3;
+
+// 低于此宽度的 atomic 一律 denied。
+//
+// 暴露成公开常量而非让测试写死 2：写死会让「调整这个门槛」变成一次跨文件的
+// 散弹式修改。注意这是**本 slave 实现**的能力边界，不是协议约束——spec 对
+// atomic 的 a_size 没有下限，故 monitor **绝不能**把 size < 2 的 atomic
+// 判成违规（详见 spec 文档 §6.3）。
+static constexpr uint8_t kMinAtomicSize = 2;
+
+// atomic 的宽度门槛，两端都算。调用点在 do_a_chan_op()：它必须在
+// beat_get_u64() 取操作数**之前**判，否则越界宽度会撞 assert 而不是回 denied。
+static inline bool atomic_size_ok(uint8_t size) {
+  return size >= kMinAtomicSize && size <= kMaxAtomicSize;
 }
 
 } // namespace tl

@@ -185,7 +185,7 @@ class TlSlave {
     // 留着一个只写不读的同名字段，下一个人会以为它是权威副本。
     uint64_t ready_cycle = 0; // 这个字段也要初值：d_chan_tick() 会直接比它
     uint32_t m_link = 0;
-    uint64_t data = 0;
+    Beat data;                  // R0：随 ChanA::data 一起加宽
     uint8_t param = 0;
     uint64_t addr = 0;
     uint8_t size = 0;
@@ -249,13 +249,10 @@ class TlSlave {
   };
 
 public:
-  // 低于此宽度的 atomic 一律 denied。
-  //
-  // 暴露成公开常量而非让测试写死 2：写死会让「调整这个门槛」变成一次跨文件的
-  // 散弹式修改。注意这是**本 slave 实现**的能力边界，不是协议约束——spec 对
-  // atomic 的 a_size 没有下限，故 monitor **绝不能**把 size < 2 的 atomic
-  // 判成违规（详见 spec 文档 §6.3）。
-  static constexpr uint8_t kMinAtomicSize = 2;
+  // 保留既有公开 API；权威定义位于 types.h，供 TlSlave、L2 与参考模型共用。
+  // 使用别名而不是复制字面量，避免两处能力边界静默分叉。
+  static constexpr uint8_t kMinAtomicSize = tl::kMinAtomicSize;
+  static constexpr uint8_t kMaxAtomicSize = tl::kMaxAtomicSize;
 
   // [base, base + bytes) 之外的地址一律 denied。base 与 bytes 须按 p.w 对齐。
   //
@@ -304,7 +301,7 @@ public:
   //     假绿，而这里是 debug 工具——你恰恰在东西已经不对时才会调它，且很可能
   //     就是想看一个怀疑越界的地址。崩掉等于没有工具，印 "--" 则既不编造数值
   //     也不阻断调试。
-  //   * 每行末尾附 little-endian 组装出的 data_t，可直接与波形里的 a_data /
+  //   * 每行末尾附 little-endian 组装出的 Beat，可直接与波形里的 a_data /
   //     d_data 逐位对比；含区间外字节的行不给这个数值，不拿 0 冒充真实内容。
   void dump_mem(uint64_t addr, size_t n, const char *tag = nullptr) const;
 
@@ -347,24 +344,10 @@ private:
   // 一对镜像：同一 (addr, mask) 下 write 之后 read 必须还原。addr 须为 beat
   // 起点，mask 是 byte lane 掩码（active_mask 的产物）。read 不改内存，标
   // const。
-  void read(uint64_t addr, uint64_t &data, mask_t mask) const;
-  void write(uint64_t addr, uint64_t data, mask_t mask);
-
-  // denied 响应的 d_corrupt。判据是「这条响应带不带数据」，不是「请求是不是
-  // Intent」：
-  //   AccessAckData（Get / Atomic）—— §7.2.5 "If d_denied is HIGH then
-  //     d_corrupt must also be high"，故 denied 时必须 1（义务 3 / 8）
-  //   AccessAck（Put*）—— Table 19 的 d_corrupt "Reserved, must be 0" 是
-  //     **无条件**的，denied 不是例外（义务 3）
-  //   HintAck（Intent）—— Table 28 同样无条件为 0（义务 9）
-  //   Grant / ReleaseAck —— 不带数据，同样 0
-  //
-  // 原来写的是 `req.opa != OpA::Intent`，于是 denied 的 PutFullData 也发
-  // corrupt=1，被 monitor 报 D_CORRUPT_ACCESSACK。两种写法只在 Put 上分歧，
-  // 而 Intent 恰好是唯一被单独想到的例外 —— 少想了一个。
-  static bool denied_corrupt(OpD opcode) {
-    return opcode == OpD::AccessAckData || opcode == OpD::GrantData;
-  }
+  // R0：载荷从 uint64_t 变成 Beat（整拍，容量 64B）。write 取 const& 而不是值：
+  // 64 字节按值传两次拷贝，而这两个函数在每条事务上各被调用两三次。
+  void read(uint64_t addr, Beat &data, mask_t mask) const;
+  void write(uint64_t addr, const Beat &data, mask_t mask);
 
   // 参数是**字节数**，不是 a_size（log2）。原来这个参数叫 size，而它的两个
   // 调用点一个传 `1U << req.size`、一个传 `p_.w`，都是字节数——名字是唯一
@@ -413,31 +396,6 @@ private:
                      uint32_t bytes, LogOp subop) {
     return atomic_apply<LogicNarrow, LogicWide>(op_a, op_b, res, mask, bytes,
                                                 subop);
-  }
-
-  bool is_arith_op_valid(uint8_t op) {
-    switch (static_cast<AriOp>(op)) {
-    case AriOp::MIN:
-    case AriOp::MAX:
-    case AriOp::MINU:
-    case AriOp::MAXU:
-    case AriOp::ADD:
-      return true;
-    default:
-      return false;
-    }
-  }
-
-  bool is_logic_op_valid(uint8_t op) {
-    switch (static_cast<LogOp>(op)) {
-    case LogOp::XOR:
-    case LogOp::OR:
-    case LogOp::AND:
-    case LogOp::SWAP:
-      return true;
-    default:
-      return false;
-    }
   }
 
   // 两个 evaluate 是**重载**而非 ari_/log_ 两个名字：这样 atomic_apply() 里
@@ -494,9 +452,14 @@ private:
   template <class Narrow, class Wide, class Op>
   bool atomic_apply(uint64_t op_a, uint64_t op_b, uint64_t &res, mask_t mask,
                     uint32_t bytes, Op subop) {
-    // 支持的宽度：窄宽（Narrow）与整条总线。原来写死 `size != 4 && size != 8`，
-    // 现在从 sizeof 与 p_.w 推出来，w 改了不用回来改这一行。
-    if (bytes != sizeof(Narrow) && bytes != p_.w)
+    // 支持的宽度：窄宽（Narrow）与 ALU 的宽宽（Wide），即 4B 与 8B。
+    //
+    // 判据原来是 `bytes != sizeof(Narrow) && bytes != p_.w`。**对 w <= 8 的每一种
+    // 配置，两种写法的结果逐位相同**（w=8 → {4,8}；w=4 → {4}；w<=2 时下面那条
+    // `bytes < sizeof(Narrow)` 兜掉），所以既有用例的行为不变。区别只出现在
+    // R0 加宽之后：`bytes != p_.w` 会放过 bytes == 64，然后下面 `1ull << (8*64)`
+    // 是 UB。ALU 的能力由 Wide 决定，不由总线宽度决定 —— 让签名里的类型说这件事。
+    if (bytes != sizeof(Narrow) && bytes != sizeof(Wide))
       return false;
     // 比 Narrow 还窄的操作数一律 denied。**这一条不是冗余**：上面那个判据在
     // `bytes == p_.w` 这一支上会放过任何等于总线宽的宽度，于是 p_.w <= 2 时
@@ -517,9 +480,22 @@ private:
     const uint32_t lane_off = lowest_bit_index(mask);
     if (lane_off % bytes != 0)
       return false;
-    if (mask != static_cast<mask_t>(((1u << bytes) - 1u) << lane_off))
+    // mask_t 运算，不是 `1u << lane_off`：加宽后 lane_off 可以到 63，而
+    // `1u << 32` 在 32 位 unsigned 上是 UB。
+    if (mask != static_cast<mask_t>((((mask_t{1} << bytes) - 1) << lane_off)))
       return false;
 
+    // ---- 操作数契约（R0 改动）----
+    // op_a / op_b / res 一律**右对齐到 lane 0**，只有低 bytes 字节有意义。
+    // 原来三者都在**线上位置**（本函数自己按 lane_off 移位、并把 op_a 的非活跃
+    // lane 原样搬进 res）。加宽之后线上位置最远可以到第 56 字节，一个 uint64_t
+    // 装不下「整拍 + 位置」，所以 lane 的搬运交给调用方（beat_get_u64 /
+    // beat_set_u64）。
+    //
+    // 两处等价性：调用方写回时带 mask，所以旧版在 res 里保留非活跃 lane 本来就
+    // 是多余的；lane_off 现在只参与上面的 mask 合法性判定，不再参与运算。
+    // 这也让本函数与 tb/atomic_model.h 的契约对齐了 —— 那份参考 ALU 从第一天起
+    // 就是右对齐语义。
     if (bytes == sizeof(Wide)) {
       res = static_cast<uint64_t>(evaluate<Wide>(
           static_cast<Wide>(op_a), static_cast<Wide>(op_b), subop));
@@ -527,13 +503,8 @@ private:
     }
 
     using UN = typename std::make_unsigned<Narrow>::type;
-    const uint32_t shift = 8u * lane_off;
-    const Narrow a = static_cast<Narrow>(op_a >> shift);
-    const Narrow b = static_cast<Narrow>(op_b >> shift);
-    const uint64_t r =
-        static_cast<uint64_t>(static_cast<UN>(evaluate<Narrow>(a, b, subop)));
-    const uint64_t lane = ((1ull << (8u * bytes)) - 1ull) << shift;
-    res = (op_a & ~lane) | ((r << shift) & lane);
+    res = static_cast<uint64_t>(static_cast<UN>(evaluate<Narrow>(
+        static_cast<Narrow>(op_a), static_cast<Narrow>(op_b), subop)));
     return true;
   }
 

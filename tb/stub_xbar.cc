@@ -4,6 +4,17 @@
 
 namespace tl {
 
+namespace {
+// 载荷篡改（负向注入：让 xbar checker 的逐字段透传比对报违规）。
+//
+// 只翻低 8 字节：w = 8 时与加宽前的 `s.data ^= K` 逐位相同，而 w = 64 时也照样
+// 触发比对失败 —— checker 比的是整拍 64 字节，改一个字节就够。不写成整拍取反是
+// 为了让"注入了什么"在波形的首 8B 列里直接看得见。
+void tamper_payload(Beat& d, uint64_t k) {
+  beat_set_u64(d, 0, 8, u64_of_beat(d) ^ k);
+}
+}  // namespace
+
 TlStubXbar::TlStubXbar(const LinkParams& up, const LinkParams& down,
                        uint32_t n_masters)
     : up_(up),
@@ -112,7 +123,7 @@ void TlStubXbar::tick() {
                    ? ((b.link << (up_.o + 1)) | b.sig.source)
                    : map_source(b.link, b.sig.source);
     if (inj.tamper_a_payload) {
-      s.data    ^= 0xDEADBEEFCAFEBABEull;
+      tamper_payload(s.data, 0xDEADBEEFCAFEBABEull);
       s.address ^= 0x100;  // 保持 8 字节对齐，不连带触发 A_ADDR_ALIGN
     }
     A.set_signal(s);
@@ -128,7 +139,7 @@ void TlStubXbar::tick() {
                    ? ((b.link << (up_.o + 1)) | b.sig.source)
                    : map_source(b.link, b.sig.source);
     if (inj.tamper_c_payload) {
-      s.data    ^= 0x0F0F0F0F0F0F0F0Full;
+      tamper_payload(s.data, 0x0F0F0F0F0F0F0F0Full);
       s.address ^= 0x100;  // 保持 8B 对齐，不连带触发 C_ACQ_MASK_FULL
     }
     C.set_signal(s);

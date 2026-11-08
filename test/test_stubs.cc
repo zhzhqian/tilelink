@@ -36,7 +36,7 @@ class StubSlaveTest : public ::testing::Test {
     return s;
   }
 
-  ChanA legal_put(uint64_t addr, uint8_t size, data_t data,
+  ChanA legal_put(uint64_t addr, uint8_t size, uint64_t data,
                   uint32_t src = 0) const {
     ChanA s;
     s.opcode  = OpA::PutFullData;

@@ -1,7 +1,7 @@
 #include "tl/slave.h"
 
 #include <cassert>
-#include <cinttypes> // PRIx64：data_t 是 uint64_t，在别的平台上未必是 unsigned long
+#include <cinttypes> // PRIx64：地址是 uint64_t，在别的平台上未必是 unsigned long
 #include <cstdio>
 #include <cstring>
 
@@ -60,22 +60,28 @@ void TlSlave::dump_mem(uint64_t addr, size_t n, const char *tag) const {
   for (uint64_t row = first; row < last; row += w) {
     std::fprintf(stderr, "0x%08" PRIx64 ":", row);
     bool all_in = true;
-    data_t beat = 0;
+    Beat beat;
     for (uint64_t i = 0; i < w; ++i) {
       const uint64_t a = row + i;
       if (a >= base_ && a < base_ + bytes_) {
         const uint8_t b = mem_[a - base_];
         std::fprintf(stderr, " %02x", b);
-        beat |= static_cast<data_t>(b) << (8 * i);
+        beat[static_cast<uint32_t>(i)] = b;
       } else {
         std::fprintf(stderr, " --");
         all_in = false;
       }
     }
-    if (all_in)
-      std::fprintf(stderr, "  | 0x%016" PRIx64 "\n", beat);
+    // 行末那个 little-endian 组装值的用途是「直接与波形里的 a_data / d_data
+    // 逐位对比」，所以它只在两边都是一个 u64 的时候才有意义：w > 8 时波形本身
+    // 也不再打整拍值（monitor.cc 的 data 列改成了首 8B + 全拍 hash），而左边
+    // 那串逐字节输出已经是完整信息，再拼一个 8 字节的截断值只会误导。
+    if (!all_in)
+      std::fprintf(stderr, "  | (含区间外字节，不给整拍值)\n");
+    else if (w <= 8)
+      std::fprintf(stderr, "  | 0x%016" PRIx64 "\n", u64_of_beat(beat));
     else
-      std::fprintf(stderr, "  | (含区间外字节，不给 data_t)\n");
+      std::fprintf(stderr, "  | (w > 8：整拍值见左侧逐字节)\n");
   }
 }
 
@@ -93,23 +99,26 @@ void TlSlave::dump_mem(uint64_t addr, size_t n, const char *tag) const {
 // 前提由 assert 强制而非静默钳位（本仓库的验证取向）：addr 必须落在
 // [base_, base_ + bytes_) 内且整个 beat 都在范围内。越界访问 mem_ 只有 ASan
 // 看得见，而 ASan 不是每一跑都开。
-void TlSlave::read(uint64_t addr, uint64_t &data, mask_t mask) const {
+void TlSlave::read(uint64_t addr, Beat &data, mask_t mask) const {
   assert(addr >= base_ && addr + p_.w <= base_ + bytes_ &&
          "read beat out of slave range");
-  data = 0;
+  // 整拍清零而不是只清 [0, w)：Beat 的不变式是「高于 w 的字节恒 0」（types.h），
+  // 而 operator== 无条件比全部 64 字节。少了这一句，data 里上一次调用的残留会
+  // 让一次比较在 w 之外的字节上失配 —— 现象是"数据错了"，原因在这一行。
+  data = Beat{};
   const uint64_t off = addr - base_;
   for (uint32_t idx = 0; idx < p_.w; ++idx)
     if (test_bit(mask, idx))
-      data |= static_cast<uint64_t>(mem_[off + idx]) << (8u * idx);
+      data[idx] = mem_[off + idx];
 }
 
-void TlSlave::write(uint64_t addr, uint64_t data, mask_t mask) {
+void TlSlave::write(uint64_t addr, const Beat &data, mask_t mask) {
   assert(addr >= base_ && addr + p_.w <= base_ + bytes_ &&
          "write beat out of slave range");
   const uint64_t off = addr - base_;
   for (uint32_t idx = 0; idx < p_.w; ++idx)
     if (test_bit(mask, idx))
-      mem_[off + idx] = static_cast<uint8_t>(data >> (8u * idx));
+      mem_[off + idx] = data[idx];
 }
 
 // handle_arith_op / handle_log_op 与 split_64 / merge_64 已合并进 slave.h 的
@@ -247,7 +256,7 @@ TlSlave::InflyReq TlSlave::make_req(const ChanA &pkt, const DataPermCtxPtr &pte,
 void TlSlave::handle_a_chan_cmd(const ChanA &pkt) {
   DataPermCtxPtr pte;
   auto addr = pkt.address;
-  auto addr_align = address_align(addr);
+  auto addr_align = address_align(p_, addr);
   auto pte_it = pt_.find(addr_align);
   if (pte_it == pt_.end()) {
     pte = std::make_shared<DataPermContext>(addr, 0, Perm::T);
@@ -420,9 +429,9 @@ void TlSlave::b_chan_tick() {
     auto probe_id = req.probe_master();
     assert(req.probe_masters);
     B.set_valid();
-    B.signal().address = address_align(req.addr);
+    B.signal().address = address_align(p_, req.addr);
     // 整条 line 全部 lane。原来是 req.mask —— 那个字段从未被赋值，恒 0。
-    B.signal().mask = static_cast<mask_t>((1u << p_.w) - 1u);
+    B.signal().mask = full_mask(p_);
     B.signal().opcode = req.opb;
     B.signal().size = p_.max_size();
     B.signal().source = map_source(probe_id, req.source);
@@ -475,14 +484,14 @@ void TlSlave::handle_c_chan_cmd(const ChanC &pkt) {
   const SourceHalves half = split_source(pkt.source);
   const uint32_t m_link = half.link;
   const uint32_t m_source = half.source;
-  uint64_t data = pkt.data;
+  const Beat &data = pkt.data;
   // C 通道消息是整条 line（D3），key 与 handle_a_chan_cmd() 必须是**同一把
-  // 钥匙**：那边插的是 address_align(addr)，这里原来查的是原始 addr，于是每条
+  // 钥匙**：那边插的是 address_align(p_, addr)，这里原来查的是原始 addr，于是每条
   // Release 都 miss、新建一个 entry，directory 的历史全丢。
-  const uint64_t line = address_align(pkt.address);
+  const uint64_t line = address_align(p_, pkt.address);
   auto new_p = get_prune_report_perm(pkt.param);
   auto pte_it = pt_.find(line);
-  const mask_t line_mask = static_cast<mask_t>((1u << p_.w) - 1u);
+  const mask_t line_mask = full_mask(p_);
   switch (pkt.opcode) {
   case OpC::ProbeAckData:
   case OpC::ProbeAck: {
@@ -587,7 +596,7 @@ void TlSlave::do_release(InflyRelease &req, ChanD &d_sig) {
   d_sig.sink = 0;
   d_sig.data = 0;
   if (req.opc == OpC::ReleaseData) {
-    write(req.addr, req.pte->data, static_cast<mask_t>((1u << p_.w) - 1u));
+    write(req.addr, req.pte->data, full_mask(p_));
   }
   req.pte->directory = clr_bit(req.pte->directory, req.m_link);
 }
@@ -622,34 +631,60 @@ void TlSlave::do_a_chan_op(InflyReq &req, ChanD &d_sig) {
     d_sig.corrupt = denied_corrupt(req.opd);
     return;
   }
-  auto req_addr_align = req.addr & ~(p_.w - 1);
-  uint64_t ori_data, a_data = req.data;
-  uint64_t res_data;
-  auto mask = req.mask;
+  const uint64_t req_addr_align = address_align(p_, req.addr);
+  // 整拍掩码。原来这四处写的是字面量 `0xff` —— 它同时表达了「8 条 lane」与
+  // 「整条 beat」两件事，而加宽之后只有后者是本意（w = 64 时 0xff 只盖住 1/8
+  // 条 line，剩下 56 字节保持旧值，且 scoreboard 只比 active lane，查不出来）。
+  const mask_t line_mask = full_mask(p_);
+  const mask_t mask = req.mask;
   auto pte = req.pte;
+  // atomic 的 lane 搬运（slave.h atomic_apply 的右对齐契约）：操作数从线上位置
+  // 收到 lane 0，结果再放回去。lane_off 由 a_address 与 w 决定，与 mask 一致性
+  // 由 atomic_apply 自己校验。
+  const uint32_t lane_off = static_cast<uint32_t>(req.addr & (p_.w - 1));
+  Beat ori_beat;
+  uint64_t res_data = 0;
   switch (req.opa) {
   case OpA::Get:
-    write(req_addr_align, pte->data, 0xff);
+    write(req_addr_align, pte->data, line_mask);
     read(req_addr_align, d_sig.data, mask);
     pte->directory = set_bit(pte->directory, req.m_link);
     break;
   case OpA::PutFullData:
   case OpA::PutPartialData:
     write(req_addr_align, req.data, mask);
-    read(req_addr_align, pte->data, 0xff);
+    read(req_addr_align, pte->data, line_mask);
     break;
   case OpA::ArithmeticData:
-    write(req_addr_align, pte->data, 0xff);
+    write(req_addr_align, pte->data, line_mask);
     d_sig.denied = !is_arith_op_valid(req.param);
     if (d_sig.denied)
       break;
-    read(req_addr_align, ori_data, mask);
-    d_sig.data = ori_data;
-    d_sig.denied = !handle_arith_op(ori_data, a_data, res_data, mask, req_bytes,
+    read(req_addr_align, ori_beat, mask);
+    d_sig.data = ori_beat; // 旧值，线上位置（§8.2.1）
+    // 宽度门槛挡在**取操作数之前**：beat_get_u64 只做到 8 字节，一条 size = 6
+    // 的 atomic 会撞它的 assert 而不是拿到 denied。atomic_apply 内部那份同样的
+    // 判据留着（两道，取向同 slave.h 那条「不是冗余」的注释）。
+    //
+    // 位置是 load-bearing：**必须在 read + d_sig.data 之后**。挡在它们之前会让
+    // 被拒的窄 atomic 把 d_data 驱动成 0，而加宽前驱动的是旧值。两者都合规
+    // （denied 的 AccessAckData 必然 corrupt=1，d_data 是 don't-care），但 R0
+    // 的判据是「w = 8 下逐位不变」—— 实测正是这一处让
+    // wave_AtomicTest.SizeBelowMinIsDenied.txt 成为 362 份波形里唯一不一致的
+    // 那份（d_data 0x2211 -> 0x0）。
+    if (!atomic_size_ok(req.size)) {
+      d_sig.denied = true;
+      break;
+    }
+    d_sig.denied = !handle_arith_op(beat_get_u64(ori_beat, lane_off, req_bytes),
+                                    beat_get_u64(req.data, lane_off, req_bytes),
+                                    res_data, mask, req_bytes,
                                     static_cast<AriOp>(req.param));
     if (!d_sig.denied) {
-      write(req_addr_align, res_data, mask);
-      read(req_addr_align, pte->data, 0xff);
+      Beat res_beat;
+      beat_set_u64(res_beat, lane_off, req_bytes, res_data);
+      write(req_addr_align, res_beat, mask); // 只改 active lane
+      read(req_addr_align, pte->data, line_mask);
       req.next_perm = Perm::T;
     }
     break;
@@ -657,13 +692,22 @@ void TlSlave::do_a_chan_op(InflyReq &req, ChanD &d_sig) {
     d_sig.denied = !is_logic_op_valid(req.param);
     if (d_sig.denied)
       break;
-    read(req_addr_align, ori_data, mask);
-    d_sig.data = ori_data;
-    d_sig.denied = !handle_log_op(ori_data, a_data, res_data, mask, req_bytes,
+    read(req_addr_align, ori_beat, mask);
+    d_sig.data = ori_beat;
+    // 同 ArithmeticData：挡板在 read 之后（见那边的注释）。
+    if (!atomic_size_ok(req.size)) {
+      d_sig.denied = true;
+      break;
+    }
+    d_sig.denied = !handle_log_op(beat_get_u64(ori_beat, lane_off, req_bytes),
+                                  beat_get_u64(req.data, lane_off, req_bytes),
+                                  res_data, mask, req_bytes,
                                   static_cast<LogOp>(req.param));
     if (!d_sig.denied) {
-      write(req_addr_align, res_data, mask);
-      read(req_addr_align, pte->data, 0xff);
+      Beat res_beat;
+      beat_set_u64(res_beat, lane_off, req_bytes, res_data);
+      write(req_addr_align, res_beat, mask);
+      read(req_addr_align, pte->data, line_mask);
       req.next_perm = Perm::T;
     }
     break;

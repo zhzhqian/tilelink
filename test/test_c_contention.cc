@@ -41,7 +41,7 @@ class CContentionTest : public MultiCTb {
     t.size    = 3;
     return t;
   }
-  static Txn mk_put_full(uint64_t addr, data_t data) {
+  static Txn mk_put_full(uint64_t addr, uint64_t data) {
     Txn t;
     t.opcode  = OpA::PutFullData;
     t.address = addr;
@@ -167,7 +167,7 @@ TEST_F(CContentionTest, ConcurrentWirePutsWithLiveHolder) {
   push(2, mk_get(kLine));
   ASSERT_TRUE(run_until_idle(600));
   ASSERT_EQ(masters_[2]->done().size(), 1u);
-  const data_t v = masters_[2]->done()[0].data;
+  const uint64_t v = u64_of_beat(masters_[2]->done()[0].data);
   EXPECT_TRUE(v == 0x5A || v == 0x5B) << "actual=" << v;
   EXPECT_EQ(perm(0, kLine), Perm::N);
 }

@@ -3,6 +3,8 @@
 #include <cassert>
 #include <cstdio>
 
+#include "beat_fmt.h"
+
 namespace tl {
 
 namespace {
@@ -12,13 +14,21 @@ std::string hex(uint64_t v) {
   std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v));
   return b;
 }
+// 同名重载而不是新名字：调用点写的是 hex(s.data)，而 s.data 的类型在 R0 之后
+// 变成了 Beat。精确匹配优先于 Beat(uint64_t) 的隐式转换，所以 hex(addr) 仍走
+// 上面那支。
+//
+// 印的是「首 8 字节 + 全拍指纹」而不是 64 个字节：这条诊断（COH_GRANT_FRESH）
+// 要回答的是"新鲜度对不对"，128 个十六进制字符会把违规消息本身埋掉；而指纹对
+// **任何**字节的变化都敏感，所以"两边不同"这件事不会被首 8 字节的巧合相同掩盖。
+std::string hex(const Beat& x) { return beat_wave_field(x, Beat::kBytes); }
 }  // namespace
 
 TlCohChecker::TlCohChecker(uint32_t n_masters) : n_(n_masters) {
   assert(n_masters >= 1);
 }
 
-void TlCohChecker::poke(uint64_t line_addr, data_t data) {
+void TlCohChecker::poke(uint64_t line_addr, Beat data) {
   assert((line_addr & 7) == 0 && "poke must be line aligned (D3)");
   mem_[line_addr] = MemEnt{data, true};
 }

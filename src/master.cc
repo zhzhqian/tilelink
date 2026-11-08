@@ -55,7 +55,7 @@ void TlMaster::start_release(const DataPermCtxPtr &pte, Perm target) {
   assert(target < pte->p && "voluntary Release must actually shrink");
   fly_rel_.valid = true;
   fly_rel_.awaiting_ack = false;
-  fly_rel_.line = address_align(pte->addr);
+  fly_rel_.line = address_align(p_, pte->addr);
   // Release 的 c_source 是**本地新分配**的，不是任何 Probe 的回声（义务 17）。
   fly_rel_.source = source_pool_.alloc();
   fly_rel_.pte = pte;
@@ -253,7 +253,7 @@ void TlMaster::a_chan_tick() {
       // coherence 事务要独占在途表：前面还有别的在途请求时先等它们退休。
       if (!fly_reqs_.empty())
         return;
-      const uint64_t want_line = address_align(tx.address);
+      const uint64_t want_line = address_align(p_, tx.address);
       auto it = pt_.find(want_line);
       const Perm cur = (it == pt_.end()) ? Perm::N : it->second->p;
       // (1) Grow 参数对齐。a_param 是**迁移**而不是目标：NtoB / NtoT 断言"我现在
@@ -285,7 +285,7 @@ void TlMaster::a_chan_tick() {
     tx.source = source_pool_.alloc();
 
     DataPermCtxPtr pte;
-    const uint64_t addr_aligned = address_align(tx.address);
+    const uint64_t addr_aligned = address_align(p_, tx.address);
     auto pte_it = pt_.find(addr_aligned);
     if (pte_it == pt_.end()) {
       // TODO: currently we have infinite pt_
@@ -353,12 +353,12 @@ void TlMaster::b_chan_tick() {
     // 在线上交错时（§9.2 Figure 30 的撞车），Probe 到达时本地权限可能已经落到
     // N。spec 给的答案不是崩，是回一条不收缩的 Report（NtoN / BtoB），由下面
     // c_chan_tick() 的 `want >= cur ⟹ Report` 分支产出。
-    auto pte_it = pt_.find(address_align(pkt.address));
+    auto pte_it = pt_.find(address_align(p_, pkt.address));
     DataPermCtxPtr pte;
     if (pte_it == pt_.end()) {
-      pte = std::make_shared<DataPermContext>(address_align(pkt.address), 0,
+      pte = std::make_shared<DataPermContext>(address_align(p_, pkt.address), 0,
                                               Perm::N);
-      pt_[address_align(pkt.address)] = pte;
+      pt_[address_align(p_, pkt.address)] = pte;
     } else {
       pte = pte_it->second;
     }

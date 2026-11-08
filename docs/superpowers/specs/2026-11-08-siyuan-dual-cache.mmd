@@ -1,0 +1,20 @@
+flowchart TD
+  subgraph Hart0["Hart 0: OoO RV64GC"]
+    C0["Fetch / LSU / MMU"]
+    I0["L1 I: 4 KiB"]
+    D0["L1 D: 4 KiB"]
+    C0 --> I0
+    C0 --> D0
+  end
+  subgraph Hart1["Hart 1: OoO RV64GC"]
+    C1["Fetch / LSU / MMU"]
+    I1["L1 I: 4 KiB"]
+    D1["L1 D: 4 KiB"]
+    C1 --> I1
+    C1 --> D1
+  end
+  I0 & D0 & I1 & D1 --> X["TL-C xbar: 4 to 1"]
+  X --> L2["Shared L2: 32 KiB / 64 B line / LRU"]
+  L2 --> M["TL-UL adapter: shared DRAM bus"]
+  C0 & C1 --> UC["Ordered asynchronous MMIO"]
+  UC --> DEV["Shared CLINT / PLIC / UART"]

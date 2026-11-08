@@ -33,7 +33,7 @@ class ScoreboardTest : public ::testing::Test {
     return idx;
   }
 
-  Rsp ack(size_t idx, const Txn& t, data_t data = 0, bool denied = false) {
+  Rsp ack(size_t idx, const Txn& t, uint64_t data = 0, bool denied = false) {
     Rsp r;
     r.txn_index = idx;
     r.source    = 0;
@@ -446,7 +446,7 @@ TEST_F(ScoreboardTest, HintDoesNotWrite) {
 // ---- 多 master / accept-order 路径（设计文档 §7）----
 
 namespace {
-Txn put_full(uint64_t addr, data_t data) {
+Txn put_full(uint64_t addr, uint64_t data) {
   Txn t;
   t.opcode  = OpA::PutFullData;
   t.address = addr;
@@ -461,7 +461,7 @@ Txn get_txn(uint64_t addr) {
   t.size    = 3;
   return t;
 }
-Rsp rsp_for(size_t idx, data_t data, bool denied = false) {
+Rsp rsp_for(size_t idx, uint64_t data, bool denied = false) {
   Rsp r;
   r.txn_index = idx;
   r.data      = data;

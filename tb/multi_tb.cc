@@ -438,7 +438,7 @@ ChanA StubXbarTb::legal_get(uint64_t addr, uint8_t size, uint32_t src) const {
   return s;
 }
 
-ChanA StubXbarTb::legal_put_full(uint64_t addr, uint8_t size, data_t data,
+ChanA StubXbarTb::legal_put_full(uint64_t addr, uint8_t size, Beat data,
                                  uint32_t src) const {
   ChanA s;
   s.opcode  = OpA::PutFullData;
@@ -593,7 +593,7 @@ ChanA RealXbarStubTb::legal_get(uint64_t addr, uint8_t size,
   return s;
 }
 
-ChanA RealXbarStubTb::legal_put_full(uint64_t addr, uint8_t size, data_t data,
+ChanA RealXbarStubTb::legal_put_full(uint64_t addr, uint8_t size, Beat data,
                                      uint32_t src) const {
   ChanA s;
   s.opcode  = OpA::PutFullData;

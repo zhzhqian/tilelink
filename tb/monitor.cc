@@ -1,5 +1,6 @@
 #include "monitor.h"
 
+#include "beat_fmt.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -119,7 +120,7 @@ void TlMonitor::check_a(uint64_t cycle, const ChanA& s) {
       // 边界（比 spec 严），违规报 C_ACQ_MASK_FULL 而非通用 mask 规则。
       if (s.size != p_.max_size() ||
           (s.address & ((1ull << p_.max_size()) - 1)) != 0 ||
-          s.mask != static_cast<mask_t>((1u << p_.w) - 1u)) {
+          s.mask != full_mask(p_)) {
         fail(cycle, rule::kCAcquireMaskFull,
              "a_size=" + dec(s.size) + " a_address=" + hex(s.address) +
                  " a_mask=" + hex(s.mask) + " max_size=" + dec(p_.max_size()));
@@ -308,7 +309,7 @@ static bool full_line_ok(const LinkParams& p, uint8_t size, uint64_t address,
                          mask_t mask, bool has_mask) {
   if (size != p.max_size()) return false;
   if ((address & ((1ull << p.max_size()) - 1)) != 0) return false;
-  if (has_mask && mask != static_cast<mask_t>((1u << p.w) - 1u)) return false;
+  if (has_mask && mask != full_mask(p)) return false;
   return true;
 }
 
@@ -433,7 +434,7 @@ void TlMonitor::sample(uint64_t cycle) {
   have_last_cycle_ = true;
   last_cycle_      = cycle;
 
-  Beat beat{cycle,   a_->is_valid(), a_->is_ready(), d_->is_valid(), d_->is_ready(),
+  WaveSample beat{cycle,   a_->is_valid(), a_->is_ready(), d_->is_valid(), d_->is_ready(),
             a_->get_signal(), d_->get_signal()};
   if (is_c) {
     // 逐字段按名赋值（Rsp 约定）：bool 同型相邻，位置初始化写错顺序无诊断。
@@ -662,9 +663,22 @@ std::string TlMonitor::waveform_range(size_t begin) const {
   // 注意 d_prm / d_sink 两列**无条件打印**，于是 UL/UH 的输出也随之变化：
   // TL-C 之前的波形文件不能再当 diff 基线用，需要重新取一份。
   const bool is_c = p_.level == Level::C;
+  // ---- mask / data 两列的宽度跟着 w 走（R0 加宽）----
+  // w <= 8 时三个数字算出 2 / 6 / 18，与加宽前写死的 `0x%02x` / `%-6s` /
+  // `0x%016llx` / `%-18s` **逐字符相同** —— 既有波形文件仍可当 diff 基线。
+  // w = 64 时 mask 是 16 位十六进制、data 是「首 8B + 全拍指纹」（见
+  // beat_fmt.h：一行一拍是硬约束，128 个十六进制字符印不下）。
+  const int mask_digits = static_cast<int>((p_.w + 3) / 4);
+  const int mask_w = mask_digits + 2 > 6 ? mask_digits + 2 : 6;
+  const int data_w = static_cast<int>(beat_wave_width(p_.w));
+  auto pad = [](const char* t, int n) {
+    std::string r = t;
+    while (static_cast<int>(r.size()) < n) r += ' ';
+    return r;
+  };
   std::string s =
-      "cycle  a_val a_rdy a_op     a_prm a_src a_addr     a_size a_mask "
-      "a_data             | "
+      "cycle  a_val a_rdy a_op     a_prm a_src a_addr     a_size " +
+      pad("a_mask", mask_w) + " " + pad("a_data", data_w) + " | " +
       "d_val d_rdy d_op    d_prm d_src d_sink d_size d_den d_cor d_data";
   if (is_c) {
     s += " | b_val b_rdy b_op     b_prm b_src b_addr"
@@ -673,12 +687,14 @@ std::string TlMonitor::waveform_range(size_t begin) const {
   }
   s += "\n";
   for (size_t k = begin; k < wave_.size(); ++k) {
-    const Beat& b = wave_[k];
+    const WaveSample& b = wave_[k];
     char line[256];
     if (b.a_valid) {
+      char mask_s[24];
+      std::snprintf(mask_s, sizeof mask_s, "0x%0*llx", mask_digits,
+                    static_cast<unsigned long long>(b.a.mask));
       std::snprintf(line, sizeof line,
-                    "%6llu   %d     %d   %-8s %-5u %-5u 0x%08llx %-6u 0x%02x   "
-                    "0x%016llx | ",
+                    "%6llu   %d     %d   %-8s %-5u %-5u 0x%08llx %-6u %-*s %-*s | ",
                     static_cast<unsigned long long>(b.cycle), b.a_valid ? 1 : 0,
                     b.a_ready ? 1 : 0,
                     kAInfo[static_cast<uint8_t>(b.a.opcode) & 7].name,
@@ -686,13 +702,14 @@ std::string TlMonitor::waveform_range(size_t begin) const {
                     static_cast<unsigned>(b.a.source),
                     static_cast<unsigned long long>(b.a.address),
                     static_cast<unsigned>(b.a.size),
-                    static_cast<unsigned>(b.a.mask),
-                    static_cast<unsigned long long>(b.a.data));
+                    mask_w, mask_s,
+                    data_w, beat_wave_field(b.a.data, p_.w).c_str());
     } else {
       std::snprintf(line, sizeof line,
-                    "%6llu   0     %d   %-8s %-5s %-5s %-10s %-6s %-6s %-18s | ",
+                    "%6llu   0     %d   %-8s %-5s %-5s %-10s %-6s %-*s %-*s | ",
                     static_cast<unsigned long long>(b.cycle),
-                    b.a_ready ? 1 : 0, "-", "-", "-", "-", "-", "-", "-");
+                    b.a_ready ? 1 : 0, "-", "-", "-", "-", "-",
+                    mask_w, "-", data_w, "-");
     }
     s += line;
     // C 模式下 B/C/E 列要接在同一行，故 D 列的行尾换行此时不印，由末尾统一补。
@@ -700,14 +717,14 @@ std::string TlMonitor::waveform_range(size_t begin) const {
     if (b.d_valid) {
       std::snprintf(line, sizeof line,
                     "  %d     %d   %-7s %-5u %-5u %-6u %-6u %-5d %-5d "
-                    "0x%016llx%s",
+                    "%s%s",
                     b.d_valid ? 1 : 0, b.d_ready ? 1 : 0,
                     kDInfo[static_cast<uint8_t>(b.d.opcode) & 7].name,
                     static_cast<unsigned>(b.d.param),
                     b.d.source, b.d.sink,
                     static_cast<unsigned>(b.d.size), b.d.denied ? 1 : 0,
                     b.d.corrupt ? 1 : 0,
-                    static_cast<unsigned long long>(b.d.data), nl);
+                    beat_wave_field(b.d.data, p_.w).c_str(), nl);
     } else {
       std::snprintf(line, sizeof line,
                     "  0     %d   %-7s %-5s %-5s %-6s %-6s %-5s %-5s %s%s",

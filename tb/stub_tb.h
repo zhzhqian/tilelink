@@ -61,16 +61,16 @@ class StubTb : public ::testing::Test {
   // 不要直接给 helper 传非法参数：它们内部调用 active_mask，而后者断言 size 与
   // 对齐，会在 helper 里就 abort，根本走不到 monitor。
   ChanA legal_get(uint64_t addr, uint8_t size, uint32_t src = 0) const;
-  ChanA legal_put_full(uint64_t addr, uint8_t size, data_t data,
+  ChanA legal_put_full(uint64_t addr, uint8_t size, Beat data,
                        uint32_t src = 0) const;
   ChanA legal_put_partial(uint64_t addr, uint8_t size, mask_t mask,
                           uint32_t src = 0) const;
 
   // TL-UH。param 用 uint8_t 而非 AriOp/LogOp/HintOp：负向用例要能传越界值
   // （如 ArithmeticData 的 5）来触发 param 范围违规，而枚举类型传不进去。
-  ChanA legal_arith(uint64_t addr, uint8_t size, uint8_t param, data_t data,
+  ChanA legal_arith(uint64_t addr, uint8_t size, uint8_t param, Beat data,
                     uint32_t src = 0) const;
-  ChanA legal_logic(uint64_t addr, uint8_t size, uint8_t param, data_t data,
+  ChanA legal_logic(uint64_t addr, uint8_t size, uint8_t param, Beat data,
                     uint32_t src = 0) const;
   ChanA legal_intent(uint64_t addr, uint8_t size, uint8_t param,
                      uint32_t src = 0) const;

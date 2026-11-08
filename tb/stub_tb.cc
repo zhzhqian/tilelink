@@ -69,7 +69,7 @@ ChanA StubTb::legal_get(uint64_t addr, uint8_t size, uint32_t src) const {
   return a;
 }
 
-ChanA StubTb::legal_put_full(uint64_t addr, uint8_t size, data_t data,
+ChanA StubTb::legal_put_full(uint64_t addr, uint8_t size, Beat data,
                              uint32_t src) const {
   ChanA a;
   a.opcode  = OpA::PutFullData;
@@ -93,7 +93,7 @@ ChanA StubTb::legal_put_partial(uint64_t addr, uint8_t size, mask_t mask,
 }
 
 ChanA StubTb::legal_arith(uint64_t addr, uint8_t size, uint8_t param,
-                          data_t data, uint32_t src) const {
+                          Beat data, uint32_t src) const {
   ChanA a;
   a.opcode  = OpA::ArithmeticData;
   a.param   = param;
@@ -108,7 +108,7 @@ ChanA StubTb::legal_arith(uint64_t addr, uint8_t size, uint8_t param,
 }
 
 ChanA StubTb::legal_logic(uint64_t addr, uint8_t size, uint8_t param,
-                          data_t data, uint32_t src) const {
+                          Beat data, uint32_t src) const {
   ChanA a;
   a.opcode  = OpA::LogicalData;
   a.param   = param;

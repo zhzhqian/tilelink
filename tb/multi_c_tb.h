@@ -63,7 +63,7 @@ class MultiCTb : public ::testing::Test {
   uint64_t cycle() const { return cycle_; }
   void poke(uint64_t addr, const uint8_t* src, size_t n);
   // coh checker 的 GrantData 新鲜度基准（8B line 粒度）。
-  void poke_line(uint64_t line_addr, data_t data);
+  void poke_line(uint64_t line_addr, Beat data);
 
   std::string waveform() const;
   std::string waveform(uint32_t link_id) const;
@@ -132,7 +132,7 @@ class StubCTb : public ::testing::Test {
   // ---- 测试只读视图与背压 ----
   const LinkParams& up() const { return up_; }
   // coh checker 的 GrantData 新鲜度基准（stub 堆栈没有真内存，只喂参考表）。
-  void poke_line(uint64_t line_addr, data_t data) { coh_->poke(line_addr, data); }
+  void poke_line(uint64_t line_addr, Beat data) { coh_->poke(line_addr, data); }
   bool fired_c(uint32_t link) const { return m_[link]->c_fired_last_cycle(); }
   bool fired_e(uint32_t link) const { return m_[link]->e_fired_last_cycle(); }
   const std::vector<ChanB>& captured_b(uint32_t link) const {

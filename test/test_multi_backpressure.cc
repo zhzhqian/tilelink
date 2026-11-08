@@ -227,8 +227,8 @@ TEST_F(XbarBackpressureTest, XbarIdleAfterBackpressureDrains) {
 
 class MultiMasterBackpressureTest : public MultiMasterTb {
  protected:
-  static data_t pattern(uint32_t master, uint64_t k) {
-    return (static_cast<data_t>(0xA0 + master) << 56) | k;
+  static uint64_t pattern(uint32_t master, uint64_t k) {
+    return (static_cast<uint64_t>(0xA0 + master) << 56) | k;
   }
   static Txn mk_get(uint64_t addr) {
     Txn t;
@@ -237,7 +237,7 @@ class MultiMasterBackpressureTest : public MultiMasterTb {
     t.size = 3;
     return t;
   }
-  static Txn mk_put(uint64_t addr, data_t data) {
+  static Txn mk_put(uint64_t addr, uint64_t data) {
     Txn t;
     t.opcode = OpA::PutFullData;
     t.address = addr;
@@ -302,7 +302,7 @@ TEST_F(MultiMasterBackpressureTest, MasterDBufferDepthOneAbsorbsConcurrentRespon
   build(cfg);
   for (uint32_t i = 0; i < 2; ++i) {
     for (int k = 0; k < 4; ++k) {
-      const data_t v = pattern(i, k);
+      const uint64_t v = pattern(i, k);
       poke(0x1000 + 0x100 * i + 8 * k,
            reinterpret_cast<const uint8_t*>(&v), 8);
       push(i, mk_get(0x1000 + 0x100 * i + 8 * k));

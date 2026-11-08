@@ -9,10 +9,19 @@ TileLink 的 cycle-accurate C++ 模型，最终服务于 CPU simulator。
 （N >= 1；`N == 1` 是合法退化情形）。多 slave / 宽度转换 / 协议降级不在范围内。
 
 conformance level 由 `LinkParams::level` 门控（`Level{UL, UH, C, None}`，默认 `UL`）：
-**TL-UL** 与 **TL-UH 的 Atomic + Hint** 全部完成（testbench + DUT）；
-多 master / crossbar 全部完成（含 `TlXbar` DUT）；
-**TL-C 的 testbench 已交付**（B/C/E 三通道 + coh checker + 122 条用例，见「当前状态」），
-C DUT（master 权限表 / xbar B/C/E / manager directory）待开发者实现；TL-UH 的 burst 尚未开始。
+**TL-UL**、**TL-UH 的 Atomic + Hint**、多 master / crossbar、**TL-C** 全部完成
+（testbench + DUT 两侧都已交付，见「当前状态」）。**TL-UH 的 burst 不做**——
+cache 工程改走「加宽总线到 64B，line == beat == 一拍」的路线（决定 D1），
+所以本模型里永远只有单 beat 消息。
+
+**两级 cache 工程（L1 × 最多 4 + L2 + DRAM）。** R0（总线加宽到 w = 64）与
+R1（单 L1 + L2 + DRAM）已实现；R2（4 × L1 + xbar）已完成 Siyuan 双核集成，
+新增独立多 cache fixture 与 8 条回归。双核设计及验证范围见
+`docs/superpowers/specs/2026-11-08-siyuan-dual-cache.md`。
+R1 采用 TL-C 上游、data non-inclusive / metadata-inclusive L2，见
+`docs/superpowers/specs/2026-08-22-cache-hierarchy-design.md`。
+范围决定见 `docs/superpowers/specs/` 里该轮的设计文档。分工：加宽与全部测试用例由
+设计方交付，`L1Cache` / `L2Cache` 两个 DUT 由开发者实现，DRAM 复用现成的 `TlSlave`。
 
 项目采用**测试先行（TDD）**：testbench 与全部用例先写好，DUT 由开发者填。这条分工边界是硬约定：
 
@@ -79,9 +88,15 @@ TL_WAVE_DIR=/tmp/w ctest   # 改落盘目录
 | 3 个 C fixture（`MultiCTb` / `StubCTb` / `RealXbarStubCTb`，`tb/multi_c_tb.h`） | 同上，但紧凑图是**五通道**（a/b/c/d/e 各 valid+ready）——少一列都会丢掉 Probe/GrantAck 的时序线索 |
 | 4 个单 link fixture（`TlTb` / `StubTb` / `RealMasterStubSlaveTb` / `StubMasterRealSlaveTb`） | 只有一段 `完整信号图`。单 link 下紧凑图是它的真子集，加了只是噪音 |
 
-`TL_WAVE=all` 全跑约 360 份，不是 545 份——545 条里有 183 条根本不经过这 10 个 fixture
-（`MonitorTest` 56、`ScoreboardTest` 25、`StubSlaveTest` 15 等直接测组件），没有周期数据
-可转储。别去找那 183 个「丢失」的文件。
+波形的 `a_data` / `d_data` 两列**按 `w` 渲染**：`w <= 8` 时逐字符等于加宽前的 `0x%016llx`
+（TL-C 之前那批波形仍可当 diff 基线；R0 的迁移就是靠「362 份波形逐字节不变」验收的），
+`w > 8` 时是 `0x<首 8B>+<全拍指纹>`——一行一拍是硬约束，64 字节印不下 128 个十六进制字符。
+指纹对任何字节的变化敏感，但要看具体差在哪一字节，去读 scoreboard 的逐字节 diff。
+`a_mask` 列同理按 `ceil(w/4)` 位十六进制。
+
+`TL_WAVE=all` 全跑约 360 份，不是 559 份——其中有相当一批根本不经过这 10 个 fixture
+（`MonitorTest` 56、`ScoreboardTest` 25、`StubSlaveTest` 15、`WideBusTypesTest` 9 等直接测
+组件或纯函数），没有周期数据可转储。实测 559 条产出 367 份，别去找那 192 个「丢失」的文件。
 
 定位 cycle-accurate 问题时**先读这些段再动手改代码**。两次运行的文件可以直接 `diff`
 —— 定位回归比读 GUI 波形快得多。
@@ -131,15 +146,25 @@ sanitizer 那轮的波形不会被普通构建覆盖。
 
 ### 当前状态
 
-**TL-C 轮 DUT 已实现完毕（2026-08-20 实测）：基线 545 条全绿，普通构建与 sanitizer
-构建都是 545/545。** 现在判据只有一条数字，红一条就是回归。
+**当前基线：734 条（2026-11-08）= 协议层 559 + cache 自检 40 + cache DUT 135。**
+原有协议层 559 条全部保留；R1 已结束预期红阶段，任何失败都是回归。
+实现与验证记录：`docs/superpowers/plans/2026-11-08-cache-r1-implementation.md`；
+双核集成：`docs/superpowers/plans/2026-11-08-siyuan-dual-cache-implementation.md`。
 
 ```bash
 cmake --build build --target check
-cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 期望 545 passed / 0 failed
+cd build && ctest 2>&1 | grep -E 'tests passed|tests failed'   # 期望 734 tests / 0 failed
 ```
 
+559 = TL-C 轮交付时的 545 + **cache 工程 R0（Beat 加宽）的 14 条**
+（`test/test_wide_bus.cc`：9 条 types 原语 + 5 条 w = 64 端到端）。545 那部分**全部
+仍跑在 w = 8 上**，它们的作用是证明加宽没有改变旧行为；证明「w = 64 真的能用」是
+新增那 14 条的职责。两件事不能混：只有前者时，宽链路要等到 R1 的 L1/L2 DUT 一起
+上线才第一次被执行，那时一个失败分不清是载荷类型的锅还是 cache 状态机的锅。
+
 TDD 的红组阶段已经结束：不再有「预期红」名单，也不必再按 suite 前缀分类失败。
+`MultiCacheTest` 的 8 条新增用例保留六条链路的 monitor、xbar/coherence
+checker 与全量失败/崩溃波形；普通、sanitizer 和 tidy 门槛均包含它们。
 
 设计规格：`docs/superpowers/specs/2026-08-11-tl-c-design.md`（范围决定 D1–D9、
 tick 契约扩展、directory 状态机、用例清单、规则速查都在里面）。
@@ -339,7 +364,18 @@ TL-C（`tb/multi_c_tb.h`，TL-C 轮加入；全部带 coh checker，除 `RealXba
   拷贝。后果不是漏报而是 `EXPECT_FALSE(...)` **恒空绿**。
 - **要构造非法 beat，先用 `legal_get` / `legal_put_full` / `legal_put_partial` 建一个合法的，再手工覆写目标字段。**
   直接给 helper 传非法参数会在 helper 内部的 `active_mask` 断言里 abort，根本走不到 monitor。
-- **总线宽度上限是 `w = 8`。** `mask_t` 是 `uint8_t`、`data_t` 是 `uint64_t`；要更宽必须同时把 data 换成
-  `std::array`、mask 换成 `std::bitset`，只改中间量宽度不够。`active_mask` 有一条 assert 专门守这个前提。
+- **总线宽度上限是 `w = 64`**（cache 工程 R0 从 8 提上来的）。`mask_t` 是 `uint64_t`；载荷是
+  `struct Beat`（容量恒 64 字节、有效宽度是运行时的 `p.w`）。三条要点，改任何一处前先读 `types.h` 的头注：
+  - **`Beat` 的隐式转换是单向的**：`uint64_t -> Beat` 隐式（于是 `t.data = 0x1122...` 原样编译），
+    `Beat -> uint64_t` 只有具名的 `beat_get_u64` / `u64_of_beat`。把 `data` 当整数算（`>>`、`&`、`^`）
+    一律编译失败——那正是需要人重新想一遍的站点。
+  - **「高于 `w` 的字节恒 0」是不变式**，`operator==` 靠它无条件比全部 64 字节（`beat_fill` 因此必须收
+    `LinkParams`）。破坏它的后果是 w = 8 的比对在看不见的字节上失配。
+  - **整拍掩码写 `full_mask(p)`，别写 `0xff` 或 `(1u << p.w) - 1`**：前者在 w = 64 上只盖住 1/8 条 line
+    （而 scoreboard 只比 active lane，查不出来），后者是 UB。同理 line 对齐写 `address_align(p, addr)`，
+    它的粒度来自 `p.w` 而不是 `sizeof`。
+- **atomic 的宽度是 `[kMinAtomicSize, kMaxAtomicSize]` = 4B..8B 两端都有界。** 上界是 R0 加的：w = 64 上
+  `a_size = 6` 协议合法，而两边的 ALU 都在 `uint64_t` 上算。DUT 回 `denied`，scoreboard 必须镜像同一条
+  上界——参考模型比 DUT 宽松是最坏方向的不一致。
 - `EveryK` 背压的 `offset` 默认 0 意味着**第 0 周期就是高**。想制造「第一拍就被拒」需要 `offset = 1`，否则
   被拒/重新 present 的路径根本不会被走到，测试绿得毫无意义。

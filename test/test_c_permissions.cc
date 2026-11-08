@@ -41,7 +41,7 @@ class CPermTest : public MultiCTb {
     t.size    = 3;
     return t;
   }
-  static Txn mk_put_full(uint64_t addr, data_t data) {
+  static Txn mk_put_full(uint64_t addr, uint64_t data) {
     Txn t;
     t.opcode  = OpA::PutFullData;
     t.address = addr;

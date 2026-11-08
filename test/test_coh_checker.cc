@@ -23,7 +23,7 @@ class CohCheckerTest : public StubCTb {
   // Acquire -> Grant{,Data} -> GrantAck 全流程，结束后权限落定。
   void grant_flow(uint32_t link, uint32_t src, uint64_t line, Grow grow,
                   Cap cap, uint32_t sink, bool with_data = false,
-                  data_t data = 0) {
+                  uint64_t data = 0) {
     ChanA a = legal_acquire(line, grow, src);
     drive_a(link, a);
     run(1);
@@ -52,7 +52,7 @@ class CohCheckerTest : public StubCTb {
 
   // Probe -> ProbeAck 全流程。
   void probe_flow(uint32_t link, uint32_t up_src, uint64_t line, Cap cap,
-                  uint8_t shrink, bool with_data = false, data_t data = 0) {
+                  uint8_t shrink, bool with_data = false, uint64_t data = 0) {
     drive_b(legal_probe(line, cap, dn_src(up(), link, up_src)));
     run(1);
     drive_b(ChanB{}, false);

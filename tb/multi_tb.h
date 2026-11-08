@@ -111,7 +111,7 @@ class StubXbarTb : public ::testing::Test {
   // 合法 beat helper。source 是**上游** source（< 2^up.o）；想构造非法值，
   // 先建合法的再手工覆写（同 StubTb 的约定）。
   ChanA legal_get(uint64_t addr, uint8_t size, uint32_t src) const;
-  ChanA legal_put_full(uint64_t addr, uint8_t size, data_t data,
+  ChanA legal_put_full(uint64_t addr, uint8_t size, Beat data,
                        uint32_t src) const;
 
   bool xbar_has_rule(const char* r) const;
@@ -153,7 +153,7 @@ class RealXbarStubTb : public ::testing::Test {
 
   void drive_a(uint32_t link, const ChanA& sig, bool valid = true);
   ChanA legal_get(uint64_t addr, uint8_t size, uint32_t src) const;
-  ChanA legal_put_full(uint64_t addr, uint8_t size, data_t data,
+  ChanA legal_put_full(uint64_t addr, uint8_t size, Beat data,
                        uint32_t src) const;
 
   bool xbar_has_rule(const char* r) const;

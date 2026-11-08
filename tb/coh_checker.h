@@ -43,7 +43,7 @@ class TlCohChecker {
 
   // 与 fixture 的 slave/scoreboard 同步预置内存初值（GrantData 新鲜度判定的
   // 基准）。地址按 8B line 对齐断言。
-  void poke(uint64_t line_addr, data_t data);
+  void poke(uint64_t line_addr, Beat data);
 
   // 上游第 i 条 link：master 的 A/C/E 出口，xbar 的 up_b(i)/up_d(i) 出口。
   void attach_up(uint32_t i, const OutPort<ChanA>& master_a,
@@ -141,7 +141,7 @@ class TlCohChecker {
   // manager 内存参考（GrantData 新鲜度 / 写回落点）。known=false 时跳过
   // COH_GRANT_FRESH（partial/atomic 副作用不建模，见 .cc 注释）。
   struct MemEnt {
-    data_t data = 0;
+    Beat data = 0;
     bool   known = false;
   };
   std::map<uint64_t, MemEnt> mem_;

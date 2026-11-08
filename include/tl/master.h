@@ -209,7 +209,7 @@ class TlMaster {
     uint64_t addr = 0;
     Perm ask_perm = Perm::N;
     uint8_t size = 0;
-    uint64_t data = 0;
+    Beat data;                 // 整条 line 的载荷（R0：随 ChanC::data 一起加宽）
     DataPermCtxPtr pte;
     OpB opb = OpB::ProbeBlock;
     OpC opc = OpC::ProbeAck;
@@ -234,7 +234,7 @@ class TlMaster {
     uint64_t line = 0;
     uint32_t source = 0;
     uint8_t param = 0;
-    uint64_t data = 0;
+    Beat data;                 // 同上
     // Release 之后本地剩下的权限。容量替换是 N（整条交回），而「为了让接下来
     // 那条 Acquire 的 Grow 参数合法」而做的收缩可能只到 B（TtoB）。
     Perm target = Perm::N;

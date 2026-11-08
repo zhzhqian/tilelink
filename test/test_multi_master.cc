@@ -17,8 +17,8 @@ using namespace tl;
 
 class MultiMasterTest : public MultiMasterTb {
  protected:
-  static data_t pattern(uint32_t master, uint64_t k) {
-    return (static_cast<data_t>(0xA0 + master) << 56) | k;
+  static uint64_t pattern(uint32_t master, uint64_t k) {
+    return (static_cast<uint64_t>(0xA0 + master) << 56) | k;
   }
 
   static Txn mk_get(uint64_t addr, uint8_t size = 3) {
@@ -28,7 +28,7 @@ class MultiMasterTest : public MultiMasterTb {
     t.size    = size;
     return t;
   }
-  static Txn mk_put_full(uint64_t addr, data_t data, uint8_t size = 3) {
+  static Txn mk_put_full(uint64_t addr, uint64_t data, uint8_t size = 3) {
     Txn t;
     t.opcode  = OpA::PutFullData;
     t.address = addr;
@@ -36,7 +36,7 @@ class MultiMasterTest : public MultiMasterTb {
     t.data    = data;
     return t;
   }
-  static Txn mk_put_partial(uint64_t addr, mask_t mask, data_t data,
+  static Txn mk_put_partial(uint64_t addr, mask_t mask, uint64_t data,
                             uint8_t size = 3) {
     Txn t;
     t.opcode  = OpA::PutPartialData;
@@ -46,7 +46,7 @@ class MultiMasterTest : public MultiMasterTb {
     t.data    = data;
     return t;
   }
-  static Txn mk_atomic_add(uint64_t addr, data_t operand, uint8_t size = 3) {
+  static Txn mk_atomic_add(uint64_t addr, uint64_t operand, uint8_t size = 3) {
     Txn t;
     t.opcode  = OpA::ArithmeticData;
     t.param   = static_cast<uint8_t>(AriOp::ADD);
@@ -77,7 +77,7 @@ TEST_F(MultiMasterTest, SingleMasterDegenerateMatchesDirectTb) {
   cfg.latency_n = 1;
   build(cfg);
 
-  const data_t preload = pattern(0, 42);
+  const uint64_t preload = pattern(0, 42);
   poke(0x1000, reinterpret_cast<const uint8_t*>(&preload), 8);
   push(0, mk_get(0x1000));
   push(0, mk_put_full(0x1040, pattern(0, 7)));
@@ -124,7 +124,7 @@ TEST_F(MultiMasterTest, SingleMasterPutPartialRoundTrip) {
 TEST_F(MultiMasterTest, TwoMastersIndependentRangesGet) {
   build();
   for (int k = 0; k < 4; ++k) {
-    const data_t v0 = pattern(0, k), v1 = pattern(1, k);
+    const uint64_t v0 = pattern(0, k), v1 = pattern(1, k);
     poke(0x1000 + 8 * k, reinterpret_cast<const uint8_t*>(&v0), 8);
     poke(0x1800 + 8 * k, reinterpret_cast<const uint8_t*>(&v1), 8);
   }
@@ -152,7 +152,7 @@ TEST_F(MultiMasterTest, TwoMastersIndependentRangesPutFull) {
     uint8_t o0[8], o1[8];
     peek8(0x1000 + 8 * k, o0);
     peek8(0x1800 + 8 * k, o1);
-    data_t v0, v1;
+    uint64_t v0, v1;
     std::memcpy(&v0, o0, 8);
     std::memcpy(&v1, o1, 8);
     EXPECT_EQ(v0, pattern(0, k));
@@ -205,7 +205,7 @@ TEST_F(MultiMasterTest, FourMastersIndependentRangesRoundTrip) {
 
 TEST_F(MultiMasterTest, TwoMastersSameAddressWritesSerialize) {
   build();
-  const data_t X = pattern(0, 99), Y = pattern(1, 99);
+  const uint64_t X = pattern(0, 99), Y = pattern(1, 99);
   push(0, mk_put_full(0x1000, X));
   push(1, mk_put_full(0x1000, Y));
   ASSERT_TRUE(run_until_idle(200));
@@ -217,14 +217,14 @@ TEST_F(MultiMasterTest, TwoMastersSameAddressWritesSerialize) {
   // 且 scoreboard（accept-order 求值）零失配（TearDown 断言）。
   uint8_t o[8];
   peek8(0x1000, o);
-  data_t v;
+  uint64_t v;
   std::memcpy(&v, o, 8);
   EXPECT_TRUE(v == X || v == Y);
 }
 
 TEST_F(MultiMasterTest, TwoMastersSameAddressReadWriteTwoPhase) {
   build();
-  const data_t X = pattern(0, 5);
+  const uint64_t X = pattern(0, 5);
   push(0, mk_put_full(0x1000, X));
   ASSERT_TRUE(run_until_idle(100));
   push(1, mk_get(0x1000));
@@ -245,14 +245,14 @@ TEST_F(MultiMasterTest, AtomicFromTwoMastersSameAddressSerializes) {
   ASSERT_EQ(masters_[0]->done().size(), 1u);
   ASSERT_EQ(masters_[1]->done().size(), 1u);
   // 串行化 => 两个旧值必然一个是 0 一个是 1，终值必然是 2
-  std::array<data_t, 2> olds = {masters_[0]->done()[0].data,
-                                masters_[1]->done()[0].data};
+  std::array<uint64_t, 2> olds = {u64_of_beat(masters_[0]->done()[0].data),
+                                  u64_of_beat(masters_[1]->done()[0].data)};
   std::sort(olds.begin(), olds.end());
   EXPECT_EQ(olds[0], 0u);
   EXPECT_EQ(olds[1], 1u);
   uint8_t o[8];
   peek8(0x1000, o);
-  data_t v;
+  uint64_t v;
   std::memcpy(&v, o, 8);
   EXPECT_EQ(v, 2u);
 }
@@ -280,7 +280,7 @@ TEST_F(MultiMasterTest, UhMixedAtomicAndHintThroughXbar) {
   EXPECT_EQ(masters_[1]->done()[0].opcode, OpD::HintAck);
   uint8_t o[8];
   peek8(0x1000, o);
-  data_t v;
+  uint64_t v;
   std::memcpy(&v, o, 8);
   EXPECT_EQ(v, 105u);
 }
@@ -294,7 +294,7 @@ TEST_F(MultiMasterTest, SingleMasterSaturates16Sources) {
   cfg.latency_n = 1;
   build(cfg);
   for (int k = 0; k < 16; ++k) {
-    const data_t v = pattern(0, k);
+    const uint64_t v = pattern(0, k);
     poke(0x1000 + 8 * k, reinterpret_cast<const uint8_t*>(&v), 8);
     push(0, mk_get(0x1000 + 8 * k));
   }
@@ -314,7 +314,7 @@ TEST_F(MultiMasterTest, FourMastersSaturateDownstreamSourceSpace) {
   build(cfg);
   for (uint32_t i = 0; i < 4; ++i) {
     for (int k = 0; k < 4; ++k) {
-      const data_t v = pattern(i, k);
+      const uint64_t v = pattern(i, k);
       const uint64_t a = 0x1000 + 0x100 * i + 8 * k;
       poke(a, reinterpret_cast<const uint8_t*>(&v), 8);
       push(i, mk_get(a));
@@ -333,7 +333,7 @@ TEST_F(MultiMasterTest, FourMastersSaturateDownstreamSourceSpace) {
 
 TEST_F(MultiMasterTest, DeniedResponseRoutedToRequestingMaster) {
   build();
-  const data_t v0 = pattern(0, 1);
+  const uint64_t v0 = pattern(0, 1);
   poke(0x1000, reinterpret_cast<const uint8_t*>(&v0), 8);
   push(0, mk_get(0x1000));
   push(1, mk_get(0x3000));  // 范围外（[0x1000, 0x2000)）
@@ -348,7 +348,7 @@ TEST_F(MultiMasterTest, DeniedResponseRoutedToRequestingMaster) {
 
 TEST_F(MultiMasterTest, DeniedPutDoesNotCorruptMemory) {
   build();
-  const data_t v1 = pattern(1, 2);
+  const uint64_t v1 = pattern(1, 2);
   poke(0x1000, reinterpret_cast<const uint8_t*>(&v1), 8);
   push(0, mk_put_full(0x3000, 0xDEADDEADDEADDEADull));  // 范围外
   push(1, mk_get(0x1000));
@@ -453,11 +453,11 @@ TEST_F(MultiMasterTest, GetSizeVariantsThroughXbar) {
   // OpsTest.GetNarrowerThanBusIgnoresInactiveLanes 钉死（那里用 mask_lanes()
   // 只比 active lane，0x1004/size=2 的数据在 lane 4..7）。故下面每条只读自己的
   // active lane，先移位再取宽度。
-  EXPECT_EQ(masters_[0]->done()[0].data & 0xFF, 0x01u);           // 0x1000 -> lane 0
-  EXPECT_EQ((masters_[0]->done()[1].data >> 8) & 0xFF, 0x02u);    // 0x1001 -> lane 1
-  EXPECT_EQ((masters_[1]->done()[0].data >> 16) & 0xFFFF,
+  EXPECT_EQ(u64_of_beat(masters_[0]->done()[0].data) & 0xFF, 0x01u);           // 0x1000 -> lane 0
+  EXPECT_EQ((u64_of_beat(masters_[0]->done()[1].data) >> 8) & 0xFF, 0x02u);    // 0x1001 -> lane 1
+  EXPECT_EQ((u64_of_beat(masters_[1]->done()[0].data) >> 16) & 0xFFFF,
             0x0403u);                                            // 0x1002 -> lane 2..3
-  EXPECT_EQ((masters_[1]->done()[1].data >> 32) & 0xFFFFFFFF,
+  EXPECT_EQ((u64_of_beat(masters_[1]->done()[1].data) >> 32) & 0xFFFFFFFF,
             0x08070605u);                                        // 0x1004 -> lane 4..7
   EXPECT_EQ(masters_[0]->done()[2].data, 0x100F0E0D0C0B0A09ull);  // 0x1008 -> 全 8 lane
 }
@@ -499,7 +499,7 @@ TEST_F(MultiMasterTest, PokePreloadVisibleToAllMasters) {
   MultiTbConfig cfg;
   cfg.n_masters = 4;
   build(cfg);
-  const data_t v = 0x0123456789ABCDEFull;
+  const uint64_t v = 0x0123456789ABCDEFull;
   poke(0x1000, reinterpret_cast<const uint8_t*>(&v), 8);
   for (uint32_t i = 0; i < 4; ++i) push(i, mk_get(0x1000));
   ASSERT_TRUE(run_until_idle(300));
@@ -529,7 +529,7 @@ TEST_F(MultiMasterTest, MixedOpsContendedSmallRange) {
     // 注意：不同 master 可能写同一地址，Get 读到的取决于串行化顺序，
     // 故只断言「读回值属于出现过的 pattern 家族」而非精确值。
     for (int r = 2; r < 4; ++r) {
-      const data_t got = masters_[i]->done()[r].data;
+      const uint64_t got = u64_of_beat(masters_[i]->done()[r].data);
       bool known = false;
       for (uint32_t j = 0; j < 4 && !known; ++j) {
         if (got == pattern(j, 1) || got == pattern(j, 2)) known = true;
@@ -548,7 +548,7 @@ TEST_F(MultiMasterTest, SixteenOutstandingAcrossTwoMasters) {
   build(cfg);
   for (uint32_t i = 0; i < 2; ++i) {
     for (int k = 0; k < 8; ++k) {
-      const data_t v = pattern(i, k);
+      const uint64_t v = pattern(i, k);
       const uint64_t a = 0x1000 + 0x100 * i + 8 * k;
       poke(a, reinterpret_cast<const uint8_t*>(&v), 8);
       push(i, mk_get(a));
